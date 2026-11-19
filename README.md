@@ -2,7 +2,7 @@
 
 A QGIS plugin that lets you filter, search, and — for GeoPackage layers — edit forest planning map data (森林計画図: national/private forest compartments, 小班・林班) in a spreadsheet-style table kept in sync with the map.
 
-![QGIS](https://img.shields.io/badge/QGIS-4.0%2B-green)
+![QGIS](https://img.shields.io/badge/QGIS-3.44%2B-green)
 ![Version](https://img.shields.io/badge/version-0.2.0-blue)
 
 ![Screenshot](use_compartment_compass.png)
@@ -68,6 +68,8 @@ The "Filter by selection" button (to the left of the edit-mode button) narrows t
 | Display | Shown in the table's normal column order |
 | Info | Shown read-only, always pinned after Display columns, in orange |
 
+The button at the right of the page row shows the mode of all columns (All Display / All Info / All Hidden, or Mixed when they differ). Each press sets all columns to the next mode: All Hidden → All Info → All Display, and from Mixed to All Display.
+
 ### GeoPackage editing
 
 The edit-mode button at the bottom right of the table lets you edit attribute values directly, but only for GeoPackage-format layers — the button is disabled for Shapefiles and other formats. Edits go through a normal QGIS edit session (start → commit/rollback), writing directly to the layer. Leaving edit mode with unsaved changes shows a save/discard/cancel confirmation dialog.
@@ -84,7 +86,7 @@ The Info tab's "QGIS internal ID" is the QGIS-assigned feature.id() — useful f
 
 ### Requirements
 
-- QGIS 4.0 or later
+- QGIS 3.44 or later (including QGIS 4.x)
 
 ### Installation
 
@@ -185,6 +187,8 @@ This plugin was created to improve workflow efficiency. The author is not respon
 | Display（表示） | テーブルの通常の列順で表示 |
 | Info（情報） | 読み取り専用、常にDisplay列の後ろに橙色で固定表示 |
 
+ページ送りの行の右端のボタンは、全列のモード（全て表示／全て情報表示／全て非表示、列ごとに違うときは個別）を示します。押すたびに全列を次のモードにそろえます：全て非表示 → 全て情報表示 → 全て表示 の順で、個別からは全て表示になります。
+
 ### GeoPackage編集
 
 テーブル右下の編集モードボタンで属性値をその場で編集できますが、GeoPackage形式のレイヤーに限ります——Shapefile等では無効化されます。編集は通常のQGIS編集セッション（開始→コミット/ロールバック）による直接書き込みです。編集モードを終了する際、未保存の変更があれば保存・破棄・キャンセルを選ぶ確認ダイアログが表示されます。
@@ -201,7 +205,7 @@ Info タブの「QGIS internal ID」はQGISが割り振るfeature.id()です。�
 
 ### 動作環境
 
-- QGIS 4.0 以上
+- QGIS 3.44 以上（QGIS 4.x を含む）
 
 ### インストール
 

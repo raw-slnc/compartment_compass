@@ -58,6 +58,7 @@ from .column_config_dialog import (
     COLUMN_INFO,
     ColumnConfigDialog,
 )
+from .ui_fonts import PLUGIN_PT, PLUGIN_SIZE_RULE, use_plugin_font
 
 _INFO_COLOR = QColor('#e67e22')
 # 結合(join)由来の列。GPKGレイヤーであっても結合元がGPKGとは限らないため、
@@ -424,6 +425,8 @@ class CompartmentCompassWindow(QWidget):
         parent=None,
     ):
         super().__init__(parent)
+        # QGIS のフォントサイズ設定に関係なく一つの大きさで表示する（ui_fonts）
+        use_plugin_font(self)
         self.iface = iface
         self._window_mode_callback = None
         self._set_language_callback = set_language_callback
@@ -469,9 +472,11 @@ class CompartmentCompassWindow(QWidget):
         self._cellTipLabel.setAttribute(
             Qt.WidgetAttribute.WA_ShowWithoutActivating
         )
+        # 親の無い独立した窓なのでパネルの文字の大きさが届かない。ここで渡す。
         self._cellTipLabel.setStyleSheet(
             'QLabel { background-color: #ffffdc; color: #000000; '
-            'border: 1px solid #767676; padding: 2px 4px; }'
+            'border: 1px solid #767676; padding: 2px 4px; '
+            + PLUGIN_SIZE_RULE + ' }'
         )
         self._cellTipTimer = QTimer(self)
         self._cellTipTimer.setSingleShot(True)
@@ -482,6 +487,10 @@ class CompartmentCompassWindow(QWidget):
 
         top = QHBoxLayout()
         top.addStretch(1)
+        # 左パネル（レイヤー・タブ）を閉じて表を広く使う。分割線で0まで
+        # 畳んだときもチェックが付く（_on_splitter_moved）。
+        self.chkCollapseLeft = QCheckBox(self.tr('Close left panel'))
+        top.addWidget(self.chkCollapseLeft)
         self.chkDisableZoom = QCheckBox(self.tr('Disable zoom on selection'))
         self.chkDisableZoom.setChecked(self._saved_disable_zoom)
         self.chkDisableZoom.toggled.connect(self._save_state)
@@ -690,7 +699,17 @@ class CompartmentCompassWindow(QWidget):
                 splitter_sizes = [380, 820]
         else:
             splitter_sizes = [380, 820]
+        self._update_left_min_width()
         self._splitter.setSizes(splitter_sizes)
+        # 開き直すときの左パネルの幅（閉じる前の幅。閉じたまま保存されて
+        # いたときは前回開いていた幅）
+        if splitter_sizes and splitter_sizes[0] > 0:
+            self._leftOpenWidth = splitter_sizes[0]
+        self.chkCollapseLeft.setChecked(
+            bool(splitter_sizes) and splitter_sizes[0] == 0
+        )
+        self.chkCollapseLeft.toggled.connect(self._on_collapse_left_toggled)
+        self._splitter.splitterMoved.connect(self._on_splitter_moved)
         self._splitter.splitterMoved.connect(self._save_state)
         root.addWidget(self._splitter, 1)
 
@@ -1010,6 +1029,7 @@ class CompartmentCompassWindow(QWidget):
         self._update_language_button()
         self.lblLayer.setText(self.tr('Layer:'))
         self.infoFidNameLabel.setText(self.tr('QGIS internal ID:'))
+        self.chkCollapseLeft.setText(self.tr('Close left panel'))
         self.chkDisableZoom.setText(self.tr('Disable zoom on selection'))
         self.chkWindowMode.setText(self.tr('Separate window'))
         self._leftTabs.setTabText(0, self.tr('Info'))
@@ -1038,6 +1058,7 @@ class CompartmentCompassWindow(QWidget):
                 label.setText(self.tr('Field {0}:').format(i + 1))
             if clear_btn is not None:
                 clear_btn.setText(self.tr('Clear'))
+                self.btnShowAllFields.ensurePolished()
                 clear_btn.setMinimumWidth(
                     self.btnShowAllFields.sizeHint().width()
                 )
@@ -1065,6 +1086,61 @@ class CompartmentCompassWindow(QWidget):
         ]
         for label, explanation in zip(self.tipsExplLabels, tips_explanations):
             label.setText('：' + explanation)
+        self._update_left_min_width()
+
+    def _update_left_min_width(self):
+        """左パネルの最小幅をSettingタブの中身が収まる幅にする。
+
+        Settingタブのスクロール領域に中身の幅を最小値として付けると、
+        タブ→左パネルへとその幅が最小幅として伝わる。Info・Tipsタブには
+        最小幅を付けないので、左パネルの最小幅はSettingタブで決まる。
+        分割線で0まで畳むこと（QSplitterの既定）はそのまま残す。
+        パネルが組み上がり、プラグインの文字の大きさ（ui_fonts）が全部品に
+        当たってから測る。Clearボタンの最小幅（Show all fieldsボタンの幅に
+        合わせる）も、組み立て中はQGISの文字の大きさで測られてしまうため、
+        ここで測り直す。
+        """
+        self.ensurePolished()
+        show_all_width = self.btnShowAllFields.sizeHint().width()
+        for group, _title_key, _labels, clear_btn in self._settingGroups:
+            if clear_btn is not None:
+                clear_btn.setMinimumWidth(show_all_width)
+            # レイアウトは大きさを覚えているので、変えた後は捨てさせてから測る
+            # （親のレイアウトも子の大きさを覚えているので updateGeometry で知らせる）
+            if group.layout() is not None:
+                group.layout().invalidate()
+            group.updateGeometry()
+        if self.grpTableSetting.layout() is not None:
+            self.grpTableSetting.layout().invalidate()
+        self.grpTableSetting.updateGeometry()
+        layout = self._settingContainer.layout()
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
+        self._settingScroll.setMinimumWidth(
+            self._settingContainer.sizeHint().width()
+        )
+
+    def _on_collapse_left_toggled(self, checked):
+        sizes = self._splitter.sizes()
+        total = sum(sizes)
+        if checked:
+            if sizes[0] > 0:
+                self._leftOpenWidth = sizes[0]
+            self._splitter.setSizes([0, total])
+        else:
+            left_min = self._splitter.widget(0).minimumSizeHint().width()
+            width = max(self._leftOpenWidth, left_min)
+            self._splitter.setSizes([width, max(0, total - width)])
+        self._save_state()
+
+    def _on_splitter_moved(self, *_args):
+        left = self._splitter.sizes()[0]
+        if left > 0:
+            self._leftOpenWidth = left
+        self.chkCollapseLeft.blockSignals(True)
+        self.chkCollapseLeft.setChecked(left == 0)
+        self.chkCollapseLeft.blockSignals(False)
 
     # -- 状態の保存/復元（レイヤー単位ではなく直近の状態のみ） --------------
 
@@ -1088,6 +1164,12 @@ class CompartmentCompassWindow(QWidget):
         self._saved_splitter_sizes = settings.value(
             'compartment_compass/splitter_sizes', None
         )
+        try:
+            self._leftOpenWidth = int(settings.value(
+                'compartment_compass/left_open_width', 380
+            ))
+        except (TypeError, ValueError):
+            self._leftOpenWidth = 380
 
     def _save_state(self, *_args):
         settings = QSettings()
@@ -1114,6 +1196,9 @@ class CompartmentCompassWindow(QWidget):
         )
         settings.setValue(
             'compartment_compass/splitter_sizes', self._splitter.sizes()
+        )
+        settings.setValue(
+            'compartment_compass/left_open_width', self._leftOpenWidth
         )
 
     def cleanup(self):
@@ -1164,6 +1249,17 @@ class CompartmentCompassWindow(QWidget):
         self.cmbLayer.blockSignals(False)
         if current_id != self.cmbLayer.currentData():
             self._on_layer_selected(self.cmbLayer.currentIndex())
+
+    def select_layer(self, layer_id):
+        """指定したレイヤーをレイヤー選択で選ぶ（レイヤーパネルの右クリック
+        メニューから開いたとき）。選択の切り替えは通常の操作と同じ処理を通す
+        ので、編集中なら保存の確認が出て、取り消せば元のレイヤーのまま。"""
+        idx = self.cmbLayer.findData(layer_id)
+        if idx < 0:
+            self._refresh_layer_combo()
+            idx = self.cmbLayer.findData(layer_id)
+        if idx >= 0 and idx != self.cmbLayer.currentIndex():
+            self.cmbLayer.setCurrentIndex(idx)
 
     def _process_events_alive(self):
         # processEvents()で画面処理に戻っている間に、パネルを閉じる・プラグインを
@@ -2336,13 +2432,15 @@ class CompartmentCompassWindow(QWidget):
         # Settingタブも項目数が多いと縦に長くなるため、Infoタブと同様に
         # スクロール領域に収めてタブ全体の最小高さを抑える。QScrollAreaは
         # 中身の幅を無視して縮むため、幅の最小値だけは中身のsizeHintで
-        # 明示的に固定し、横方向の最小サイズは変えない。
+        # 明示的に固定する。左パネルの最小幅はこのSettingタブの幅で決まる
+        # （_update_left_min_width、言語切替のたびに測り直す）。
         scrollArea = QScrollArea()
         scrollArea.setWidgetResizable(True)
         scrollArea.setFrameShape(QFrame.Shape.NoFrame)
         scrollArea.setWidget(container)
-        scrollArea.setMinimumWidth(container.sizeHint().width())
         layout.addWidget(scrollArea)
+        self._settingScroll = scrollArea
+        self._settingContainer = container
 
         for combo in self.infoFieldCombos:
             combo.currentIndexChanged.connect(self._update_info_tab)
@@ -2361,18 +2459,15 @@ class CompartmentCompassWindow(QWidget):
         # 名称で明示する）。
         fidRow = QHBoxLayout()
         self.infoFidNameLabel = QLabel(self.tr('QGIS internal ID:'))
-        self.infoFidNameLabel.setStyleSheet('font-weight: bold;')
+        self.infoFidNameLabel.setStyleSheet('font-weight: bold; ' + PLUGIN_SIZE_RULE)
         self.infoFidValueLabel = QLabel('')
         # px指定はDPI/OSのスケーリングで意図しない大きさになりうるため、
-        # ポイントサイズの相対指定（+2）でフォントを直接調整する。フォント差だけ
-        # だと目立たないため、バッジ風の背景・角丸も付けて視認性を上げる。
-        fidValueFont = self.infoFidValueLabel.font()
-        fidValueFont.setBold(True)
-        fidValueFont.setPointSize(fidValueFont.pointSize() + 2)
-        self.infoFidValueLabel.setFont(fidValueFont)
+        # プラグインの文字の大きさ（ui_fonts.PLUGIN_PT）+2pt を指定する。フォント差
+        # だけだと目立たないため、バッジ風の背景・角丸も付けて視認性を上げる。
         self.infoFidValueLabel.setStyleSheet(
             'background-color: #e3f2fd; color: #1565c0;'
             'border-radius: 4px; padding: 1px 8px;'
+            'font-weight: bold; font-size: {:g}pt;'.format(PLUGIN_PT + 2)
         )
         fidRow.addWidget(self.infoFidNameLabel)
         fidRow.addWidget(self.infoFidValueLabel)
@@ -2404,7 +2499,7 @@ class CompartmentCompassWindow(QWidget):
         for _ in range(INFO_FIELD_COUNT):
             row = QHBoxLayout()
             nameLabel = QLabel('')
-            nameLabel.setStyleSheet('font-weight: bold;')
+            nameLabel.setStyleSheet('font-weight: bold; ' + PLUGIN_SIZE_RULE)
             valueLabel = QLabel('')
             valueLabel.setWordWrap(True)
             row.addWidget(nameLabel)
@@ -2512,7 +2607,7 @@ class CompartmentCompassWindow(QWidget):
         for field in feature.fields():
             row = QHBoxLayout()
             nameLabel = QLabel(f'{field.name()}:')
-            nameLabel.setStyleSheet('font-weight: bold;')
+            nameLabel.setStyleSheet('font-weight: bold; ' + PLUGIN_SIZE_RULE)
             value = feature[field.name()]
             valueLabel = QLabel('' if value is None else str(value))
             valueLabel.setWordWrap(True)
@@ -2530,14 +2625,13 @@ class CompartmentCompassWindow(QWidget):
         containerLayout.addStretch(1)
 
         # 説明文・例一覧が多いと縦に長くなるため、Info/Settingタブと同様に
-        # スクロール領域に収めてタブ全体の最小高さを抑える。QScrollAreaは
-        # 中身の幅を無視して縮むため、幅の最小値だけは中身のsizeHintで
-        # 明示的に固定し、横方向の最小サイズは変えない。
+        # スクロール領域に収めてタブ全体の最小高さを抑える。幅の最小値は
+        # 付けない（左パネルの最小幅はSettingタブで決める。Settingより狭い
+        # ときは横にスクロールする）。
         scrollArea = QScrollArea()
         scrollArea.setWidgetResizable(True)
         scrollArea.setFrameShape(QFrame.Shape.NoFrame)
         scrollArea.setWidget(container)
-        scrollArea.setMinimumWidth(container.sizeHint().width())
         layout.addWidget(scrollArea)
 
     def _build_tips_group(self, parent_layout):
@@ -2646,7 +2740,10 @@ class CompartmentCompassWindow(QWidget):
                 if with_show_all:
                     # 固定値ではなく「Show all fields」ボタンの実際の幅に
                     # 追従させる（言語切替でテキスト幅が変わってもretranslate_ui
-                    # 側で再同期される）。
+                    # 側で再同期される）。表示前はプラグインの文字の大きさ
+                    # （ui_fonts のスタイルシート）がまだ当たっていないので、
+                    # 先に当ててから測る。
+                    self.btnShowAllFields.ensurePolished()
                     clear_btn.setMinimumWidth(
                         self.btnShowAllFields.sizeHint().width()
                     )

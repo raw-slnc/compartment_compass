@@ -14,11 +14,23 @@ from qgis.PyQt.QtWidgets import (
     QVBoxLayout,
 )
 
+from .ui_fonts import use_plugin_font
+
 COLUMN_DISPLAY = 'display'
 COLUMN_INFO = 'info'
 COLUMN_HIDDEN = 'hidden'
 
 _STATES = [COLUMN_DISPLAY, COLUMN_INFO, COLUMN_HIDDEN]
+# 一括ボタンは全列の今の状態（全て非表示／全て情報表示／全て表示／個別）を
+# 示す。押すと次の状態へ全列をそろえる：非表示→情報表示→表示→非表示…、
+# 個別（混在）からは表示。
+_BULK_NEXT = {
+    COLUMN_HIDDEN: COLUMN_INFO,
+    COLUMN_INFO: COLUMN_DISPLAY,
+    COLUMN_DISPLAY: COLUMN_HIDDEN,
+}
+_BULK_MIXED = 'mixed'
+_BULK_MIXED_STYLE = ''  # 個別のときは色を付けない（通常のボタン）
 
 _BTN_STYLE = {
     COLUMN_HIDDEN: (
@@ -49,6 +61,7 @@ class ColumnConfigDialog(QDialog):
 
     def __init__(self, columns, current_config=None, parent=None):
         super().__init__(parent)
+        use_plugin_font(self)
         self.setWindowTitle(self.tr('Column config'))
         self.resize(420, 560)
         self.columns = list(columns)
@@ -73,10 +86,25 @@ class ColumnConfigDialog(QDialog):
         nav.addWidget(self.lblPage)
         nav.addWidget(self.btnNext)
         nav.addStretch(1)
+        # 全列（全ページ）の一括切替。列ごとのボタンと同じく今の状態を示し、
+        # 押すと次の状態へ全列をそろえる（_BULK_NEXT）。
+        # 文字が変わっても幅が動かないよう、一番長い文字列の幅で固定する。
+        # 親を付けてプラグインの文字の大きさ（ui_fonts）を当ててから測る
+        # （親が無いとQGISの文字の大きさで測ってしまう）。
+        self.btnBulk = QPushButton(self)
+        bulk_width = 0
+        for state in (*_STATES, _BULK_MIXED):
+            self._apply_bulk_look(state)
+            self.btnBulk.ensurePolished()
+            bulk_width = max(bulk_width, self.btnBulk.sizeHint().width())
+        self.btnBulk.setFixedWidth(bulk_width)
+        self._update_bulk_button()
+        nav.addWidget(self.btnBulk)
         root.addLayout(nav)
 
         self.btnPrev.clicked.connect(self._prev_page)
         self.btnNext.clicked.connect(self._next_page)
+        self.btnBulk.clicked.connect(self._apply_bulk_state)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
@@ -154,6 +182,36 @@ class ColumnConfigDialog(QDialog):
             COLUMN_HIDDEN: self.tr('Hidden'),
         }
 
+    def _bulk_texts(self):
+        return {
+            COLUMN_HIDDEN: self.tr('All Hidden'),
+            COLUMN_INFO: self.tr('All Info'),
+            COLUMN_DISPLAY: self.tr('All Display'),
+            _BULK_MIXED: self.tr('Mixed'),
+        }
+
+    def _bulk_state(self):
+        states = set(self._config.values())
+        if len(states) == 1:
+            return states.pop()
+        return _BULK_MIXED
+
+    def _apply_bulk_look(self, state):
+        self.btnBulk.setText(self._bulk_texts()[state])
+        self.btnBulk.setStyleSheet(_BTN_STYLE.get(state, _BULK_MIXED_STYLE))
+
+    def _update_bulk_button(self):
+        self._apply_bulk_look(self._bulk_state())
+
+    def _apply_bulk_state(self):
+        current = self._bulk_state()
+        state = _BULK_NEXT.get(current, COLUMN_DISPLAY)
+        for col_name in self.columns:
+            self._config[col_name] = state
+        for _label, btn in self._grid_widgets:
+            self._apply_btn_state(btn, state)
+        self._update_bulk_button()
+
     def _apply_btn_state(self, btn, state):
         btn.setText(self._button_texts()[state])
         btn.setStyleSheet(_BTN_STYLE[state])
@@ -163,6 +221,7 @@ class ColumnConfigDialog(QDialog):
         next_state = _STATES[(idx + 1) % len(_STATES)]
         self._config[col_name] = next_state
         self._apply_btn_state(btn, next_state)
+        self._update_bulk_button()
 
     def accept(self):
         if self.columns and all(
@@ -171,6 +230,7 @@ class ColumnConfigDialog(QDialog):
             first_column = self.columns[0]
             self._config[first_column] = COLUMN_DISPLAY
             self._rebuild_grid()
+            self._update_bulk_button()
             QMessageBox.warning(
                 self,
                 self.tr('Column config'),

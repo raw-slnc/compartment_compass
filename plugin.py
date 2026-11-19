@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 import os
 import sys
-import traceback
-from datetime import datetime
 
+from qgis.core import Qgis, QgsProject, QgsVectorLayer
 from qgis.PyQt.QtCore import QCoreApplication, QSettings, Qt, QTranslator
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction, QDialog, QDockWidget, QVBoxLayout
@@ -12,6 +11,7 @@ from .panel_widget import (
     CompartmentCompassDockWidget,
     CompartmentCompassWindow,
 )
+from .ui_fonts import use_plugin_font
 
 
 class CompartmentCompass:
@@ -28,8 +28,7 @@ class CompartmentCompass:
         self._switching_container = False
         self._translator = None
         self._active_locale = 'en'
-        self._error_log_path = os.path.join(self.plugin_dir, 'error.log')
-        self._previous_excepthook = None
+        self._layerMenuAction = None
 
     @staticmethod
     def tr(message):
@@ -37,26 +36,6 @@ class CompartmentCompass:
 
     def get_active_locale(self):
         return self._active_locale
-
-    def _log_uncaught_exception(self, exc_type, exc_value, exc_tb):
-        # PyQtはスロット内の未処理例外をsys.excepthook経由でコンソールに出す
-        # だけなので、QGIS終了時に一瞬表示されて読めない問題への対策として
-        # ファイルにも残す。原因がプラグイン外でも記録され得るが、他に捕まえる
-        # 手段が無いため許容する。
-        try:
-            with open(self._error_log_path, 'a', encoding='utf-8') as f:
-                f.write(
-                    '\n--- {0} ---\n'.format(
-                        datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                    )
-                )
-                traceback.print_exception(
-                    exc_type, exc_value, exc_tb, file=f
-                )
-        except OSError:
-            pass
-        if self._previous_excepthook is not None:
-            self._previous_excepthook(exc_type, exc_value, exc_tb)
 
     def _remove_translator(self):
         if self._translator:
@@ -88,6 +67,8 @@ class CompartmentCompass:
 
         if self.actions:
             self.actions[0].setText(self.tr('Compartment Compass'))
+        if self._layerMenuAction is not None:
+            self._layerMenuAction.setText(self.tr('Open in Compartment Compass'))
         if self.dock:
             self.dock.setWindowTitle(self.tr('Compartment Compass'))
         if self.dialog:
@@ -96,9 +77,6 @@ class CompartmentCompass:
             self.window.retranslate_ui()
 
     def initGui(self):
-        if self._previous_excepthook is None:
-            self._previous_excepthook = sys.excepthook
-            sys.excepthook = self._log_uncaught_exception
         self.set_language(None)
         icon_path = os.path.join(self.plugin_dir, 'icon.svg')
         action = QAction(
@@ -111,8 +89,56 @@ class CompartmentCompass:
         self.iface.addPluginToVectorMenu(self.menu, action)
         self.actions.append(action)
 
+        # レイヤーパネルの右クリックメニュー「Compartment Compass で開く」。
+        # プラグインで扱えるレイヤー（ジオメトリのあるベクタ。レイヤー選択の
+        # 一覧と同じ条件）にだけ出すため、レイヤーごとに付ける。
+        self._layerMenuAction = QAction(
+            QIcon(icon_path),
+            self.tr('Open in Compartment Compass'),
+            self.iface.mainWindow(),
+        )
+        self._layerMenuAction.triggered.connect(self._open_from_layer_tree)
+        self.iface.addCustomActionForLayerType(
+            self._layerMenuAction, '', Qgis.LayerType.Vector, False
+        )
+        self._add_layer_menu_action(QgsProject.instance().mapLayers().values())
+        QgsProject.instance().layersAdded.connect(self._add_layer_menu_action)
+
+    @staticmethod
+    def _can_open_layer(layer):
+        return (
+            isinstance(layer, QgsVectorLayer)
+            and layer.geometryType() != Qgis.GeometryType.Null
+        )
+
+    def _add_layer_menu_action(self, layers):
+        if self._layerMenuAction is None:
+            return
+        for layer in layers:
+            if self._can_open_layer(layer):
+                self.iface.addCustomActionForLayer(self._layerMenuAction, layer)
+
+    def _open_from_layer_tree(self):
+        layer = self.iface.layerTreeView().currentLayer()
+        if not self._can_open_layer(layer):
+            return
+        self.run()
+        if self.window is not None:
+            self.window.select_layer(layer.id())
+
     def unload(self):
         self._remove_translator()
+
+        if self._layerMenuAction is not None:
+            try:
+                QgsProject.instance().layersAdded.disconnect(
+                    self._add_layer_menu_action
+                )
+            except (TypeError, RuntimeError):
+                pass
+            self.iface.removeCustomActionForLayerType(self._layerMenuAction)
+            self._layerMenuAction.deleteLater()
+            self._layerMenuAction = None
 
         for action in self.actions:
             self.iface.removePluginVectorMenu(self.menu, action)
@@ -132,10 +158,6 @@ class CompartmentCompass:
             self.dock = None
         self.window = None
 
-        if self._previous_excepthook is not None:
-            sys.excepthook = self._previous_excepthook
-            self._previous_excepthook = None
-
     def _ensure_window(self):
         if self.window is None:
             self.window = CompartmentCompassWindow(
@@ -153,6 +175,8 @@ class CompartmentCompass:
             self.tr('Compartment Compass'), self.iface.mainWindow()
         )
         self.dock.setObjectName('CompartmentCompassDock')
+        # ドックのタイトルもパネルと同じ文字の大きさにする（ui_fonts）
+        use_plugin_font(self.dock)
         self.dock.setWidget(self.window)
         self.window.attach_dock_widget(self.dock)
         self.dock.setAllowedAreas(
@@ -171,7 +195,24 @@ class CompartmentCompass:
         if self.dialog is not None:
             return
         self._ensure_window()
-        self.dialog = QDialog(None, Qt.WindowType.Window)
+        flags = Qt.WindowType.Window
+        if sys.platform == "darwin":
+            # macOS: Qt は普通の窓を全画面の「主」窓（NSWindowCollectionBehavior
+            # FullScreenPrimary）にするため、QGIS が全画面のとき別ウィンドウが別の
+            # 全画面スペースに出る。CustomizeWindowHint を付けると「補助」窓になり、
+            # 全画面の QGIS と同じスペースに出る（緑のボタンは全画面でなく拡大）。
+            # CustomizeWindowHint を付けるとタイトルバーとボタンの指定が要る。
+            # 既定のフラグに足すと WindowFullscreenButtonHint（全画面ボタン）が
+            # 残り「主」窓のままになるので、一から組み立てる。
+            flags = (
+                Qt.WindowType.Window
+                | Qt.WindowType.CustomizeWindowHint
+                | Qt.WindowType.WindowTitleHint
+                | Qt.WindowType.WindowSystemMenuHint
+                | Qt.WindowType.WindowMinMaxButtonsHint
+                | Qt.WindowType.WindowCloseButtonHint
+            )
+        self.dialog = QDialog(None, flags)
         self.dialog.setObjectName('CompartmentCompassWindow')
         self.dialog.setWindowTitle(self.tr('Compartment Compass'))
         layout = QVBoxLayout(self.dialog)

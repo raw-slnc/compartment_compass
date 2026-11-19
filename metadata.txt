@@ -4,11 +4,11 @@
 
 [general]
 name=Compartment Compass
-qgisMinimumVersion=4.0.0
+qgisMinimumVersion=3.44
 qgisMaximumVersion=4.99
 description=Filter, search, and edit vector layer attributes in a spreadsheet-style table that stays in sync with the map — find the feature first, then confirm it on the map, then act on it. Helps manage data where the map and its attributes are closely linked, such as forest planning maps (森林計画図).
 description[ja]=地図と連動するスプレッドシート風テーブルで、ベクタレイヤーの属性を絞り込み・検索・編集します。まず地物を見つけ、地図で確認してから操作する、というテーブル視点の設計です。森林計画図のように地図と情報が密接に結びついたデータの管理をサポートします。
-version=0.2.0
+version=1.0.0
 author=Hideharu Masai
 email=hideharumasai@void.mints.ne.jp
 
@@ -23,6 +23,7 @@ repository=https://github.com/raw-slnc/compartment_compass
 
 hasProcessingProvider=no
 changelog=
+    1.0.0 - [IMPORTANT] Now also runs on QGIS 3.44 and later. Column config: a button at the right of the page row shows whether all columns are Display, Info, or Hidden, and switches them all at once. A layer can be opened from its right-click menu in the Layers panel. Minor UI adjustments and improvements.
     0.2.0 - Add a "Filter by selection" button: narrow the table down to the currently selected features, then keep searching within them with the filter row; press it again or select on the map to clear it. Improved search stability and speed: filtering and clearing filters on large layers is much faster, moving from the filter row to the table with the arrow key now applies the filter you were typing first, and selecting on the map moves the focus from the filter row to the same column in the table. Fixed the filter row and table columns sometimes going out of alignment after filtering, and show a message while a large layer is loading.
     0.1.3 - Fixed table highlighting from map selection when columns are hidden, and improved column settings so at least one table column remains visible.
     0.1.2 - Improve focus-sync behavior between the table and the map; add Shift+wheel horizontal scrolling to the table; improve edit-mode functionality (copy/paste, undo/redo).

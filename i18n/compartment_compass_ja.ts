@@ -34,6 +34,26 @@
         <translation>非表示</translation>
     </message>
     <message>
+        <location filename="../column_config_dialog.py" line="174"/>
+        <source>All Hidden</source>
+        <translation>全て非表示</translation>
+    </message>
+    <message>
+        <location filename="../column_config_dialog.py" line="175"/>
+        <source>All Info</source>
+        <translation>全て情報表示</translation>
+    </message>
+    <message>
+        <location filename="../column_config_dialog.py" line="176"/>
+        <source>All Display</source>
+        <translation>全て表示</translation>
+    </message>
+    <message>
+        <location filename="../column_config_dialog.py" line="195"/>
+        <source>Mixed</source>
+        <translation>個別</translation>
+    </message>
+    <message>
         <location filename="../column_config_dialog.py" line="176"/>
         <source>Hiding all columns is not allowed. The first column, &quot;{0}&quot;, has been changed to Display.</source>
         <translation>すべての列を非表示にすることはできません。先頭列の「{0}」を表示に変更しました。</translation>
@@ -46,6 +66,11 @@
         <source>Compartment Compass</source>
         <translation>Compartment Compass</translation>
     </message>
+    <message>
+        <location filename="../plugin.py" line="128"/>
+        <source>Open in Compartment Compass</source>
+        <translation>Compartment Compass で開く</translation>
+    </message>
 </context>
 <context>
     <name>CompartmentCompassWindow</name>
@@ -53,6 +78,11 @@
         <location filename="../panel_widget.py" line="634"/>
         <source>Disable zoom on selection</source>
         <translation>選択時のズームを無効化</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="489"/>
+        <source>Close left panel</source>
+        <translation>左パネルを閉じる</translation>
     </message>
     <message>
         <location filename="../panel_widget.py" line="635"/>
