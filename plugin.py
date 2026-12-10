@@ -10,6 +10,7 @@ from qgis.PyQt.QtWidgets import QAction, QDialog, QDockWidget, QVBoxLayout
 from .panel_widget import (
     CompartmentCompassDockWidget,
     CompartmentCompassWindow,
+    restore_plugin_layer_filter,
 )
 from .ui_fonts import use_plugin_font
 
@@ -78,6 +79,13 @@ class CompartmentCompass:
 
     def initGui(self):
         self.set_language(None)
+        # 絞り込み中にQGISが落ちた・絞り込み中のプロジェクトを保存した、などで
+        # レイヤーに残ったこのプラグインのフィルターを外す。起動時に開いている
+        # レイヤーと、その後に追加されるレイヤー（プロジェクトを開いたとき・
+        # レイヤーの複製を含む）が対象。
+        for layer in QgsProject.instance().mapLayers().values():
+            restore_plugin_layer_filter(layer)
+        QgsProject.instance().layersAdded.connect(self._restore_left_filters)
         icon_path = os.path.join(self.plugin_dir, 'icon.svg')
         action = QAction(
             QIcon(icon_path),
@@ -105,6 +113,11 @@ class CompartmentCompass:
         QgsProject.instance().layersAdded.connect(self._add_layer_menu_action)
 
     @staticmethod
+    def _restore_left_filters(layers):
+        for layer in layers:
+            restore_plugin_layer_filter(layer)
+
+    @staticmethod
     def _can_open_layer(layer):
         return (
             isinstance(layer, QgsVectorLayer)
@@ -128,6 +141,12 @@ class CompartmentCompass:
 
     def unload(self):
         self._remove_translator()
+        try:
+            QgsProject.instance().layersAdded.disconnect(
+                self._restore_left_filters
+            )
+        except (TypeError, RuntimeError):
+            pass
 
         if self._layerMenuAction is not None:
             try:

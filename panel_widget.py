@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
+import hashlib
 import html
+import os
 import re
 
 from qgis.PyQt.QtCore import (
@@ -20,6 +22,8 @@ from qgis.PyQt.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDockWidget,
     QFrame,
     QGridLayout,
@@ -34,12 +38,13 @@ from qgis.PyQt.QtWidgets import (
     QTableView,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 from qgis.core import (
     Qgis,
+    QgsApplication,
     QgsCoordinateTransform,
     QgsCsException,
     QgsExpression,
@@ -58,6 +63,7 @@ from .column_config_dialog import (
     COLUMN_INFO,
     ColumnConfigDialog,
 )
+from . import table_export
 from .ui_fonts import PLUGIN_PT, PLUGIN_SIZE_RULE, use_plugin_font
 
 _INFO_COLOR = QColor('#e67e22')
@@ -228,8 +234,8 @@ def _cell_matches(cell_text, filter_text, use_numeric):
     return _text_match(cell_text, filter_text)
 
 
-def _value_filter_expression(layer, field_index, filter_text, use_numeric):
-    """列の値の一覧（uniqueValues）を判定し、一致した値だけを通す式を返す。
+def _matching_values(layer, field_index, filter_text, use_numeric):
+    """列の値の一覧（uniqueValues）を判定し、一致した値を返す。
 
     全件を読んで1件ずつ判定すると、GPKGからの読み出しだけで26万件で約4秒
     かかる（判定自体は1秒未満）。uniqueValuesはプロバイダ側（SQLite等）で
@@ -237,7 +243,7 @@ def _value_filter_expression(layer, field_index, filter_text, use_numeric):
     済む。値がすべて異なる列（26万種類）でも全件判定より速いことを実機で
     確認済み。判定は全件判定と同じ関数で行うため、絞り込みの書式はそのまま。
 
-    戻り値: 式の文字列。一致する値が無い場合は''。
+    戻り値: (一致した値のリスト, NULLが一致したか)。
     式に値を書けない型（日付等）の値がある場合はNone（呼び出し側で全件判定）。
     """
     matched = []
@@ -253,16 +259,125 @@ def _value_filter_expression(layer, field_index, filter_text, use_numeric):
             return None
         if _cell_matches(str(value), filter_text, use_numeric):
             matched.append(value)
-    column = QgsExpression.quotedColumnRef(
-        layer.fields().at(field_index).name()
-    )
+    return matched, null_matched
+
+
+def _values_condition(field_name, values, null_matched, sql=False):
+    """一致した値だけを通す条件（列 IN (値…) OR 列 IS NULL）。
+
+    sql=Trueはレイヤーのフィルター（データのSQL）用。QGISの式は文字列の
+    バックスラッシュ・改行を書き換えて引用するが、SQLはそのまま書くため、
+    文字列の引用だけ分ける。一致が無ければ''。
+    """
+    column = QgsExpression.quotedColumnRef(field_name)
+
+    def quote(value):
+        if sql and isinstance(value, str):
+            return "'" + value.replace("'", "''") + "'"
+        return QgsExpression.quotedValue(value)
+
     parts = []
-    if matched:
-        values = ','.join(QgsExpression.quotedValue(v) for v in matched)
-        parts.append(f'{column} IN ({values})')
+    if values:
+        parts.append(f'{column} IN ({",".join(quote(v) for v in values)})')
     if null_matched:
         parts.append(f'{column} IS NULL')
     return ' OR '.join(parts)
+
+
+def _subset_is_sql(layer):
+    # メモリー・CSVのフィルターはQGISの式、それ以外はデータのSQL
+    return layer.providerType() not in ('memory', 'delimitedtext')
+
+
+# 絞り込みはレイヤーのフィルター（setSubsetString）にもかける。プラグインが
+# かけたことと元のフィルターをレイヤーのカスタムプロパティに残しておく。
+# プロパティはプロジェクトに保存されるため、QGISが落ちた後や、絞り込み中に
+# 保存したプロジェクトを開いたときにも元のフィルターへ戻せる
+# （restore_plugin_layer_filter、plugin.pyから呼ぶ）。
+_PROP_ORIGINAL_SUBSET = 'compartment_compass/original_subset'
+_PROP_APPLIED_SUBSET_HASH = 'compartment_compass/applied_subset_sha256'
+
+# 一致する地物が無いときのフィルター（SQLでもQGISの式でも通る書き方）
+_MATCH_NOTHING = '1 = 0'
+
+
+def _subset_hash(subset):
+    # 地物IDの一覧をかけると長い文字列になるため、プロパティには要約を残す
+    return hashlib.sha256(subset.encode('utf-8')).hexdigest()
+
+
+def _fid_subset_column(layer):
+    """地物IDで絞り込むフィルターに書く列（式）。書けないデータならNone。
+
+    GPKGは地物IDがそのまま主キーの列（通常fid）。他のOGRのデータはOGRの
+    特別な列FID（Shapefile等。未確認）。メモリー・CSVはQGISの式なので$id。
+    PostgreSQL等は地物IDと主キーの値が一致するとは限らないため扱わない。
+    """
+    provider = layer.providerType()
+    if provider == 'ogr':
+        if layer.dataProvider().storageType() == 'GPKG':
+            pk = layer.primaryKeyAttributes()
+            if len(pk) == 1:
+                return QgsExpression.quotedColumnRef(
+                    layer.fields().at(pk[0]).name()
+                )
+            return None
+        return 'FID'
+    if provider in ('memory', 'delimitedtext'):
+        return '$id'
+    return None
+
+
+def _fid_subset(layer, fids):
+    column = _fid_subset_column(layer)
+    if column is None:
+        return None
+    if not fids:
+        return _MATCH_NOTHING
+    return f'{column} IN ({",".join(str(fid) for fid in sorted(fids))})'
+
+
+def restore_plugin_layer_filter(layer):
+    """プラグインがかけたフィルターが残っていれば、元のフィルターへ戻す。
+
+    フィルターが利用者の手で変えられていた（要約が一致しない）場合は、
+    そのフィルターを残して記録だけ消す。編集中はフィルターを変えられない
+    ため、記録を残したまま何もしない（次の機会に戻す）。
+    フィルターを変えると地図の選択が消えるため、選択は選び直す。
+
+    戻り値: レイヤーのフィルターを変えたらTrue。
+    """
+    if not isinstance(layer, QgsVectorLayer) or sip.isdeleted(layer):
+        return False
+    applied_hash = layer.customProperty(_PROP_APPLIED_SUBSET_HASH)
+    if applied_hash is None or layer.isEditable():
+        return False
+    original = layer.customProperty(_PROP_ORIGINAL_SUBSET) or ''
+    layer.removeCustomProperty(_PROP_APPLIED_SUBSET_HASH)
+    layer.removeCustomProperty(_PROP_ORIGINAL_SUBSET)
+    if _subset_hash(layer.subsetString()) != applied_hash:
+        return False
+    selected = layer.selectedFeatureIds()
+    layer.setSubsetString(original)
+    if selected:
+        layer.selectByIds(selected)
+    return True
+
+
+def restore_plugin_layer_filter_when_editing_ends(layer):
+    """編集中で今は戻せないレイヤーを、編集が終わったときに元のフィルターへ戻す。
+
+    QGIS本体で編集中のレイヤーをパネルから外したときなど。編集の終わりを
+    待つ間にQGISが落ちても、レイヤーに残した記録から次の起動時に戻す。
+    """
+    def restore():
+        try:
+            layer.editingStopped.disconnect(restore)
+        except (TypeError, RuntimeError):
+            pass
+        restore_plugin_layer_filter(layer)
+
+    layer.editingStopped.connect(restore)
 
 
 # 大規模レイヤーでも全件を即座にウィジェット化しない（QGIS標準の属性テーブルと
@@ -297,6 +412,17 @@ class _ColumnFilterProxyModel(QSortFilterProxyModel):
         # 元と同じ値を書き戻しても「変更あり」扱いになったりするため、実際の
         # 値をここに保持した元の値と比較する方式にしている。
         self._originalValues = {}
+        # 表の全選択（Ctrl+A）。マスの選択は持たず、表に出ている全行を選択色で
+        # 塗る（全マスをQtの選択にすると14万行×96列で約50秒かかったため）。
+        self._allSelected = False
+        self._allSelectedColors = (None, None)  # (背景, 文字)
+
+    def set_all_selected(self, selected, background=None, foreground=None):
+        self._allSelected = selected
+        self._allSelectedColors = (background, foreground)
+
+    def all_selected(self):
+        return self._allSelected
 
     def set_matching_fids(self, fids):
         self._matchingFids = fids
@@ -352,6 +478,11 @@ class _ColumnFilterProxyModel(QSortFilterProxyModel):
                     )
                     if current_value != self._originalValues[key]:
                         return _UNSAVED_EDIT_COLOR
+        if self._allSelected:
+            if role == Qt.ItemDataRole.BackgroundRole:
+                return self._allSelectedColors[0]
+            if role == Qt.ItemDataRole.ForegroundRole:
+                return self._allSelectedColors[1]
         return super().data(index, role)
 
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
@@ -460,8 +591,31 @@ class CompartmentCompassWindow(QWidget):
         # 検索行の条件だけで求めた一致fid集合（Noneは条件なし）。「選択で絞り込み」
         # の切替時に検索をやり直さず、この集合と組み合わせるために保持する。
         self._columnMatchedFids = None
-        # 「選択で絞り込み」を押した時点の選択fid集合（Noneは未使用）
+        # 「選択で絞り込み」で残した地物のfid集合（Noneは未使用）。押すたびに
+        # その時点の選択と重ねる（積集合）。
         self._selectionFilterFids = None
+        # 検索行の条件をレイヤーのフィルターに書いたもの。Noneは条件なし。
+        # 結合・計算の列や式にできない列があるときは一致fidの一覧で書く。
+        self._columnSubset = None
+        # レイヤーのフィルター: かけたレイヤー、元のフィルター、かけたフィルター
+        # （かけていないときはNone）
+        self._filteredLayer = None
+        self._originalSubset = None
+        self._appliedSubset = None
+        # このレイヤーには地図の絞り込みをかけられなかった（表だけで絞り込み中）
+        self._layerFilterUnavailable = False
+        # 検索の判定用に、同じデータを別に開いたレイヤー（layer.clone()）。
+        # 本体にはフィルターがかかっていて、条件をゆるめたときに外れた地物を
+        # 判定できないため、判定はこちら（元のフィルターのみ）で行う。
+        self._judgeLayer = None
+        self._filterEditTriggers = None  # 編集中に検索行を止める前の設定
+        # 編集を終えたときに検索をかけ直すか（レイヤー切替で編集を終えるときは
+        # すぐ絞り込みをリセットするため、かけ直さない）
+        self._refilterOnEditStop = True
+        # 表を読み込んだとき、前にかけたフィルターがレイヤーに残っていた（編集中
+        # で外せなかった）。その表は残ったフィルターの分しか行を持たないため、
+        # 編集が終わってフィルターが外れたら読み直す。
+        self._tableLoadedUnderLeftoverFilter = False
         self._filterGeneration = 0  # 検索ごとに進める番号（古い検索の中止判定用）
         self._load_saved_state()
 
@@ -487,7 +641,7 @@ class CompartmentCompassWindow(QWidget):
 
         top = QHBoxLayout()
         top.addStretch(1)
-        # 左パネル（レイヤー・タブ）を閉じて表を広く使う。分割線で0まで
+        # 左パネル（レイヤー・情報）を閉じて表を広く使う。分割線で0まで
         # 畳んだときもチェックが付く（_on_splitter_moved）。
         self.chkCollapseLeft = QCheckBox(self.tr('Close left panel'))
         top.addWidget(self.chkCollapseLeft)
@@ -515,33 +669,35 @@ class CompartmentCompassWindow(QWidget):
         self.cmbLayer.setMinimumContentsLength(10)
         self.cmbLayer.setMinimumWidth(220)
         layerRow.addWidget(self.cmbLayer, 1)
+        # レイヤー選択の右に、検索の書き方（Tips）と設定を開くアイコン
+        self.btnTips = QToolButton()
+        self.btnTips.setIcon(
+            QgsApplication.getThemeIcon('/mActionHelpContents.svg')
+        )
+        self.btnTips.setAutoRaise(True)
+        self.btnTips.setToolTip(self.tr('Search tips'))
+        self.btnTips.clicked.connect(self._show_tips_window)
+        layerRow.addWidget(self.btnTips)
+        self.btnSettings = QToolButton()
+        self.btnSettings.setIcon(
+            QgsApplication.getThemeIcon('/mActionOptions.svg')
+        )
+        self.btnSettings.setAutoRaise(True)
+        self.btnSettings.setToolTip(self.tr('Settings'))
+        self.btnSettings.clicked.connect(self._open_setting_dialog)
+        layerRow.addWidget(self.btnSettings)
         leftLayout.addLayout(layerRow)
 
-        self._leftTabs = QTabWidget()
-        self.tabInfo = QWidget()
-        self.tabSetting = QWidget()
-        self.tabTips = QWidget()
-        # タブページ（QWidget）は既定では自身の背景を塗らず、QTabWidgetのペイン
-        # 描画（Baseパレット＝白系）がそのまま透けて見え、周囲のUI（Windowパレット）
-        # と色味が浮く。ページ自身にWindowパレットで塗るよう明示する。
-        # 注意: スタイルシートで実装すると、そのウィジェット配下（コンボボックスの
-        # ポップアップ含む）の描画方式が変わり、選択項目のハイライト文字が見えなく
-        # なる副作用があったため、QPaletteを直接設定する方式にしている。
-        for tab_page in (self.tabInfo, self.tabSetting, self.tabTips):
-            tab_page.setAutoFillBackground(True)
-            page_palette = tab_page.palette()
-            page_palette.setColor(
-                tab_page.backgroundRole(),
-                page_palette.color(QPalette.ColorRole.Window),
-            )
-            tab_page.setPalette(page_palette)
-        self._build_setting_tab()
-        self._build_info_tab()
-        self._build_tips_tab()
-        self._leftTabs.addTab(self.tabInfo, self.tr('Info'))
-        self._leftTabs.addTab(self.tabSetting, self.tr('Setting'))
-        self._leftTabs.addTab(self.tabTips, self.tr('Tips'))
-        leftLayout.addWidget(self._leftTabs)
+        # 情報は左パネルに、設定はモーダル、Tipsは前に出したまま使える窓に置く
+        self.infoPage = QWidget()
+        self.settingPage = QWidget()
+        self.tipsPage = QWidget()
+        self._build_setting_page()
+        self._build_info_page()
+        self._build_tips_page()
+        leftLayout.addWidget(self.infoPage, 1)
+        self._settingDialog = self._build_setting_dialog()
+        self._tipsWindow = self._build_tips_window()
 
         lbl_credit = QLabel('Developed by Avid Tree Work')
         lbl_credit.setStyleSheet('color: #AAAACC; font-size: 10px; background: transparent;')
@@ -581,6 +737,24 @@ class CompartmentCompassWindow(QWidget):
             Qt.WidgetAttribute.WA_StyledBackground, True
         )
         self._filterTblSpacer.setFixedWidth(0)
+        exportRow = QHBoxLayout()
+        exportRow.setContentsMargins(0, 0, 0, 0)
+        # 書き出し。押せば書いて終わり。書き出す行は横のチェックで先に選ぶ
+        # （オフ：絞り込んだ行すべて／オン：表で選んだ行だけ）。
+        self.btnExportCsv = QPushButton(self.tr('Export CSV'))
+        self.btnExportCsv.setEnabled(False)
+        self.btnExportCsv.clicked.connect(self._export_csv)
+        exportRow.addWidget(self.btnExportCsv)
+        self.btnExportGpkg = QPushButton(self.tr('Export GPKG'))
+        self.btnExportGpkg.setEnabled(False)
+        self.btnExportGpkg.clicked.connect(self._export_gpkg)
+        exportRow.addWidget(self.btnExportGpkg)
+        self.chkExportSelected = QCheckBox(self.tr('Selected rows only'))
+        exportRow.addWidget(self.chkExportSelected)
+        self._update_export_tooltips()
+        exportRow.addStretch(1)
+        rightLayout.addLayout(exportRow)
+
         filterRow = QHBoxLayout()
         filterRow.setContentsMargins(0, 0, 0, 0)
         filterRow.setSpacing(0)
@@ -699,7 +873,7 @@ class CompartmentCompassWindow(QWidget):
                 splitter_sizes = [380, 820]
         else:
             splitter_sizes = [380, 820]
-        self._update_left_min_width()
+        self._update_setting_min_width()
         self._splitter.setSizes(splitter_sizes)
         # 開き直すときの左パネルの幅（閉じる前の幅。閉じたまま保存されて
         # いたときは前回開いていた幅）
@@ -724,7 +898,7 @@ class CompartmentCompassWindow(QWidget):
 
         self._refresh_layer_combo()
         self._update_language_button()
-        # Info/Settingタブ構築後でないとコンテナが無いため、ここで初期状態を反映する。
+        # 情報・設定の構築後でないとコンテナが無いため、ここで初期状態を反映する。
         was_blocked = self.btnShowAllFields.blockSignals(True)
         self.btnShowAllFields.setChecked(self._saved_show_all_fields)
         self.btnShowAllFields.blockSignals(was_blocked)
@@ -757,6 +931,11 @@ class CompartmentCompassWindow(QWidget):
                 if self.tbl.currentIndex().row() == self._first_visible_row():
                     self._focus_filter_row()
                     return True
+            if obj is self.tbl and event.matches(
+                QKeySequence.StandardKey.SelectAll
+            ):
+                self._select_all_rows()
+                return True
             if obj is self.tbl and event.matches(QKeySequence.StandardKey.Copy):
                 self._copy_selected_cells()
                 return True
@@ -814,6 +993,9 @@ class CompartmentCompassWindow(QWidget):
         # 選択範囲の外接矩形をタブ区切りテキストとしてクリップボードへ書き出す
         # （Excel等の表計算ソフトとの相互貼り付けも兼ねる）。飛び地選択は
         # 非対応（外接矩形をそのまま書き出すのみ）。
+        if self._filterProxy.all_selected():
+            self._copy_all_rows()
+            return
         indexes = self.tbl.selectionModel().selectedIndexes()
         if not indexes:
             return
@@ -916,6 +1098,8 @@ class CompartmentCompassWindow(QWidget):
             layer.destroyEditCommand()
 
     def _clear_selected_filter_cells(self):
+        if self._filter_locked():
+            return  # 編集中は絞り込みを固定している
         items = self.filterTbl.selectedItems()
         if not items:
             current = self.filterTbl.currentItem()
@@ -954,7 +1138,7 @@ class CompartmentCompassWindow(QWidget):
         # QAbstractItemView.setCurrentIndex()だけだと、選択も同時に行うかは
         # スタイル依存で不確定（見た目が「塗りつぶし」だったり無かったりする
         # 原因）。QItemSelectionModel側でSelectionFlag.Selectを明示することで、
-        # _sync_table_selection_from_layerと同じ確実な塗りつぶしにする。
+        # _select_table_rowsと同じ確実な塗りつぶしにする。
         self.tbl.selectionModel().setCurrentIndex(
             self._filterProxy.index(row, model_col),
             QItemSelectionModel.SelectionFlag.Select,
@@ -1030,11 +1214,16 @@ class CompartmentCompassWindow(QWidget):
         self.lblLayer.setText(self.tr('Layer:'))
         self.infoFidNameLabel.setText(self.tr('QGIS internal ID:'))
         self.chkCollapseLeft.setText(self.tr('Close left panel'))
+        self.btnExportCsv.setText(self.tr('Export CSV'))
+        self.btnExportGpkg.setText(self.tr('Export GPKG'))
+        self.chkExportSelected.setText(self.tr('Selected rows only'))
+        self._update_export_tooltips()
         self.chkDisableZoom.setText(self.tr('Disable zoom on selection'))
         self.chkWindowMode.setText(self.tr('Separate window'))
-        self._leftTabs.setTabText(0, self.tr('Info'))
-        self._leftTabs.setTabText(1, self.tr('Setting'))
-        self._leftTabs.setTabText(2, self.tr('Tips'))
+        self.btnTips.setToolTip(self.tr('Search tips'))
+        self.btnSettings.setToolTip(self.tr('Settings'))
+        self._settingDialog.setWindowTitle(self.tr('Setting'))
+        self._tipsWindow.setWindowTitle(self.tr('Tips'))
         if self.cmbLayer.count() > 0:
             self.cmbLayer.setItemText(0, self.tr('-- Select layer --'))
         self.lblLegendDisplay.setText(self.tr('■ Display'))
@@ -1043,7 +1232,7 @@ class CompartmentCompassWindow(QWidget):
             self._currentLayer, self.lblLegendJoin.isVisible()
         )
         self._update_layer_type_label(self._currentLayer)
-        self.btnSelectionFilter.setText(self.tr('Filter by selection'))
+        self._update_selection_filter_button()
         self._update_count_label()
         self.btnEditMode.setText(self.tr('Edit'))
         self.btnShowAllFields.setText(self.tr('Show all fields'))
@@ -1086,15 +1275,13 @@ class CompartmentCompassWindow(QWidget):
         ]
         for label, explanation in zip(self.tipsExplLabels, tips_explanations):
             label.setText('：' + explanation)
-        self._update_left_min_width()
+        self._update_setting_min_width()
 
-    def _update_left_min_width(self):
-        """左パネルの最小幅をSettingタブの中身が収まる幅にする。
+    def _update_setting_min_width(self):
+        """設定の窓の最小幅を、設定の中身が収まる幅にする。
 
-        Settingタブのスクロール領域に中身の幅を最小値として付けると、
-        タブ→左パネルへとその幅が最小幅として伝わる。Info・Tipsタブには
-        最小幅を付けないので、左パネルの最小幅はSettingタブで決まる。
-        分割線で0まで畳むこと（QSplitterの既定）はそのまま残す。
+        設定のスクロール領域に中身の幅を最小値として付ける（QScrollAreaは
+        中身の幅を無視して縮むため）。
         パネルが組み上がり、プラグインの文字の大きさ（ui_fonts）が全部品に
         当たってから測る。Clearボタンの最小幅（Show all fieldsボタンの幅に
         合わせる）も、組み立て中はQGISの文字の大きさで測られてしまうため、
@@ -1204,9 +1391,16 @@ class CompartmentCompassWindow(QWidget):
     def cleanup(self):
         self._cellTipTimer.stop()
         self._cellTipLabel.hide()
+        if self._tipsWindow.isVisible():
+            self._tipsWindow.close()  # 閉じたときに位置・大きさを覚える
         self._release_table_model()
         self._disconnect_selection_signal(self._currentLayer)
         self._restore_selection_color()
+        # 編集中はフィルターを変えられないため、編集が終わったときに戻す。
+        # それまでにQGISが落ちた場合も、レイヤーに残した記録から、次に
+        # プロジェクトを開いたとき（またはQGISを起動したとき）に戻す。
+        self._restore_layer_filter(leaving=True)
+        self._judgeLayer = None
         try:
             QgsProject.instance().layersAdded.disconnect(
                 self._refresh_layer_combo
@@ -1272,12 +1466,21 @@ class CompartmentCompassWindow(QWidget):
     def _on_layer_selected(self, _index):
         layer_id = self.cmbLayer.currentData()
         layer = QgsProject.instance().mapLayer(layer_id) if layer_id else None
-        if self._editModeActive and not self._try_exit_edit_mode():
+        if self._editModeActive and not self._try_exit_edit_mode(
+            refilter=False
+        ):
             self._revert_layer_combo_selection()
             return
         self._disconnect_selection_signal(self._currentLayer)
         self._restore_selection_color()
+        self._restore_layer_filter(leaving=True)
+        self._judgeLayer = None
         self._currentLayer = layer
+        # 前にこのパネルでかけたフィルターが残っていれば外してから読み込む
+        # （QGIS本体で編集中に外したまま、など。編集中なら外せないため、編集が
+        # 終わってから表を読み直す: _on_layer_editing_stopped）。
+        if layer is not None:
+            restore_plugin_layer_filter(layer)
         # レイヤー名・タイプ表示とコンボの選択反映を、続く重い読み込み処理の前に
         # 画面へ描画させる（processEventsで一度イベントループに戻す）。これが
         # 無いとコンボ選択のハイライトすら読み込み完了まで反映されず、操作が
@@ -1299,7 +1502,11 @@ class CompartmentCompassWindow(QWidget):
         if layer is not None:
             self._apply_selection_color(layer)
             self._connect_selection_signal(layer)
-            self._sync_table_selection_from_layer()
+            # 地図の選択は表へ写さない（地図の選択はフィーチャーの選択。表に
+            # 出すときは「選択で絞り込み」を使う）。
+            # QGIS本体ですでに編集中のレイヤーなら、絞り込みは固定から始める。
+            self._set_filter_locked(self._filter_locked())
+            self._update_info_tab()
             # テーブル読み込み(_populate_table)完了後にレイヤーパネル側も同期する。
             # 読み込み中の描画と競合しないよう、ここまで待ってから選択・アクティブ化する。
             self.iface.layerTreeView().setCurrentLayer(layer)
@@ -1362,8 +1569,13 @@ class CompartmentCompassWindow(QWidget):
         if not self._is_gpkg_layer(layer):
             self._set_edit_mode_checked(False)
             return
+        # 編集中はレイヤーのフィルターを変えられない（QGISの仕様）。入力途中の
+        # 検索を先に確定し、地図と表の絞り込みをそろえてから編集に入る。
+        if not self._flush_pending_filters():
+            return
         layer.startEditing()
         self._editModeActive = True
+        self._set_filter_locked(True)
         # QGIS標準のEdit>Undo/RedoやEdit>Save Layer Editsが、このパネルで
         # 編集中のレイヤーに対して働くようにする（このプラグインは独自の
         # Undo/Redoボタンを持たない）。副作用として、QGISのレイヤーパネル側の
@@ -1379,7 +1591,7 @@ class CompartmentCompassWindow(QWidget):
             | QTableView.EditTrigger.AnyKeyPressed
         )
 
-    def _try_exit_edit_mode(self):
+    def _try_exit_edit_mode(self, refilter=True):
         if not self._editModeActive:
             return True
         layer = self._currentLayer
@@ -1399,12 +1611,20 @@ class CompartmentCompassWindow(QWidget):
                 )
                 if result == QMessageBox.StandardButton.Cancel:
                     return False
-                if result == QMessageBox.StandardButton.Save:
-                    layer.commitChanges()
-                else:
-                    layer.rollBack()
+                self._refilterOnEditStop = refilter
+                try:
+                    if result == QMessageBox.StandardButton.Save:
+                        layer.commitChanges()
+                    else:
+                        layer.rollBack()
+                finally:
+                    self._refilterOnEditStop = True
             else:
-                layer.commitChanges()
+                self._refilterOnEditStop = refilter
+                try:
+                    layer.commitChanges()
+                finally:
+                    self._refilterOnEditStop = True
             # コミット後は今の値が新しい「元の値」になり、破棄後は編集前の
             # 値に戻っている。いずれの場合も赤字判定の基準をリセットして
             # 再描画する。
@@ -1414,6 +1634,58 @@ class CompartmentCompassWindow(QWidget):
         self.tbl.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
         self._set_edit_mode_checked(False)
         return True
+
+    def _filter_locked(self):
+        # レイヤーが編集中なら絞り込みを固定する（このパネルの「編集」でも、
+        # QGIS本体の編集の切り替えでも同じ）
+        layer = self._currentLayer
+        try:
+            return layer is not None and layer.isEditable()
+        except RuntimeError:
+            return False  # レイヤーのC++実体が削除済み
+
+    def _on_layer_editing_started(self):
+        self._set_filter_locked(True)
+
+    def _on_layer_editing_stopped(self):
+        layer = self._currentLayer
+        if self._tableLoadedUnderLeftoverFilter and layer is not None:
+            restore_plugin_layer_filter(layer)
+            if layer.customProperty(_PROP_APPLIED_SUBSET_HASH) is None:
+                self._tableLoadedUnderLeftoverFilter = False
+                self._populate_table(layer)
+                if sip.isdeleted(self):
+                    return
+                self._update_count_label()
+        self._set_filter_locked(False)
+        # 保存で値が変わると、レイヤーのフィルター（式）からは外れたのに表には
+        # 残っている、という食い違いが出る。保存後のデータで検索をかけ直す。
+        self._judgeLayer = None
+        if self._refilterOnEditStop and self._activeFilters:
+            self._recompute_filter_matches()
+            if not sip.isdeleted(self):
+                self._update_count_label()
+
+    def _set_filter_locked(self, locked):
+        # 編集中は絞り込みを固定する（レイヤーのフィルターを変えられないため、
+        # 検索行・選択で絞り込み・列設定（検索行をリセットする）を止める）。
+        if locked:
+            if self._filterEditTriggers is None:
+                self._filterEditTriggers = self.filterTbl.editTriggers()
+            self.filterTbl.setEditTriggers(
+                QTableView.EditTrigger.NoEditTriggers
+            )
+            self.filterTbl.setToolTip(
+                self.tr('The filter is fixed while editing.')
+            )
+        else:
+            if self._filterEditTriggers is not None:
+                self.filterTbl.setEditTriggers(self._filterEditTriggers)
+                self._filterEditTriggers = None
+            self.filterTbl.setToolTip('')
+        self.btnColumnConfig.setEnabled(not locked)
+        self._update_selection_filter_button()
+        self._update_count_label()
 
     # -- 選択シンボロジ（塗り15%・赤に一時変更し、レイヤー切替/終了時に復元） -----
 
@@ -1450,12 +1722,278 @@ class CompartmentCompassWindow(QWidget):
     # -- テーブル ⇔ 地図の選択同期 ------------------------------------------
 
     def _get_selected_fids(self):
-        fids = set()
-        for index in self.tbl.selectionModel().selectedIndexes():
-            fid = index.data(QgsAttributeTableModel.CustomRole.FeatureIdRole)
-            if fid is not None:
-                fids.add(fid)
-        return list(fids)
+        # 選択中のマスを1つずつ読むと、非表示の列も含めて行数×列数の回数に
+        # なり、Ctrl+A（14万行×96列）で約100秒かかった。選択範囲ごとに行だけを
+        # 集め、1行につき1回だけ地物IDを引く（同じ選択で約0.3秒）。
+        if self._tableModel is None:
+            return []
+        rows = set()
+        for selection_range in self.tbl.selectionModel().selection():
+            rows.update(
+                range(selection_range.top(), selection_range.bottom() + 1)
+            )
+        fids = []
+        for row in sorted(rows):
+            source_row = self._filterProxy.mapToSource(
+                self._filterProxy.index(row, 0)
+            ).row()
+            if source_row >= 0:
+                fids.append(self._tableModel.rowToId(source_row))
+        return fids
+
+    # -- 表の全選択（Ctrl+A） ------------------------------------------
+
+    def _visible_fids(self):
+        """表に出ている（絞り込み後の）全行のfidを、表の並び順で返す。"""
+        if self._tableModel is None:
+            return []
+        proxy = self._filterProxy
+        return [
+            self._tableModel.rowToId(
+                proxy.mapToSource(proxy.index(row, 0)).row()
+            )
+            for row in range(proxy.rowCount())
+        ]
+
+    def _set_all_rows_selected(self, selected):
+        if self._filterProxy.all_selected() == selected:
+            return
+        palette = self.tbl.palette()
+        self._filterProxy.set_all_selected(
+            selected,
+            palette.color(QPalette.ColorRole.Highlight),
+            palette.color(QPalette.ColorRole.HighlightedText),
+        )
+        self.tbl.viewport().update()
+
+    def _select_all_rows(self):
+        """表の全選択。マスは選ばず全行を選択色で塗り、地図で全件を選ぶ。
+
+        全マスをQtの選択にすると、表が選択の変化を受け取る処理がマスの数に
+        比例し、14万行×96列で約50秒（外すときも同じ）かかった。同期に要る
+        のは地物の集合だけなので、表の側は色で見せる。マスをクリックする・
+        検索行を触る・絞り込みが変わると、全選択は終わる。
+        """
+        layer = self._currentLayer
+        if layer is None or self._tableModel is None:
+            return
+        selection_model = self.tbl.selectionModel()
+        current = selection_model.currentIndex()
+        self._syncing_selection = True
+        try:
+            # 選択は通知なしで捨てる（今のマスの選択が大きくても軽い）。
+            # 現在のセル（キー操作の起点・情報の表示）は残す。
+            selection_model.reset()
+            if current.isValid():
+                selection_model.setCurrentIndex(
+                    current, QItemSelectionModel.SelectionFlag.NoUpdate
+                )
+            self.filterTbl.clearSelection()
+            self.filterTbl.selectionModel().clearCurrentIndex()
+            self._set_all_rows_selected(True)
+            layer.selectByIds(self._visible_fids())
+        except RuntimeError:
+            return  # レイヤーのC++実体が削除済み
+        finally:
+            self._syncing_selection = False
+        self._refresh_layer_selection(layer)
+        self._zoom_to_selection(
+            layer, pan_only=self.chkDisableZoom.isChecked()
+        )
+        self._update_info_tab()
+
+    def _copy_all_rows(self):
+        """全選択のコピー。表に出ている全行を、表示中の列で、画面の順に書き出す。"""
+        field_indexes = self._visible_field_indexes()
+        if not field_indexes:
+            return
+        fids = self._visible_fids()
+        progress = table_export.Progress(self, self.tr('Copy'))
+        try:
+            rows = self._text_rows(fids, field_indexes, progress, 0.0, 0.5)
+            progress.phase(self.tr('Making text...'), len(fids), 0.5, 1.0)
+            lines = []
+            for row in rows:
+                lines.append('\t'.join(row))
+                progress.tick(len(lines))
+            QApplication.clipboard().setText('\n'.join(lines))
+        except table_export.Canceled:
+            pass
+        finally:
+            progress.close()
+
+    def _visible_field_indexes(self):
+        """表に見えている列のフィールド番号を、画面の並び順で返す。"""
+        if self._currentLayer is None or self._tableModel is None:
+            return []
+        header = self.tbl.horizontalHeader()
+        field_indexes = []
+        for visual in range(header.count()):
+            logical = header.logicalIndex(visual)
+            if header.isSectionHidden(logical):
+                continue
+            field_index = self._modelColToFieldIndex.get(logical)
+            if field_index is not None:
+                field_indexes.append(field_index)
+        return field_indexes
+
+    def _text_rows(self, fids, field_indexes, progress, start, end):
+        """fidsの行を、field_indexesの列で、表の表示どおりの文字にして1行ずつ返す。
+
+        表のマスを1つずつ読むと14万行×96列で約93秒かかるため、データから
+        行ごとにまとめて読む（同じ量で約13秒）。値の書き方は表の表示に合わせる
+        （NULLの表記、編集ウィジェットのある列はその表示、小数は列の書式）。
+        読むところまでをここで済ませ（進み具合はstart〜end）、文字にするのは
+        返したものを回す側で進む（その間の進み具合は回す側で出す）。
+        """
+        layer = self._currentLayer
+        request = QgsFeatureRequest()
+        request.setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        request.setSubsetOfAttributes(sorted(set(field_indexes)))
+        if len(fids) < self._tableModel.rowCount():
+            request.setFilterFids(fids)
+        progress.phase(self.tr('Reading features...'), len(fids), start, end)
+        values = {}
+        for feature in layer.getFeatures(request):
+            values[feature.id()] = feature.attributes()
+            progress.tick(len(values))
+        to_text = [
+            self._value_text_function(layer, field_index)
+            for field_index in field_indexes
+        ]
+
+        def rows():
+            for fid in fids:
+                attributes = values.get(fid)
+                if attributes is None:
+                    continue
+                yield [
+                    convert(attributes[field_index])
+                    for convert, field_index in zip(to_text, field_indexes)
+                ]
+        return rows()
+
+    # -- 書き出し（CSV・GPKG） ------------------------------------------
+
+    def _update_export_tooltips(self):
+        self.chkExportSelected.setToolTip(self.tr(
+            'Off: export all filtered rows. '
+            'On: export only the rows selected in the table.'
+        ))
+
+    def _export_fids(self, title):
+        """書き出す行のfid（表の並び順）。無ければ知らせてNone。"""
+        # 打ち込んだばかりでまだ効いていない検索も、書き出す前に効かせる
+        # （書き出しの途中で効いて表が変わらないように）
+        if not self._flush_pending_filters():
+            return None
+        if self._currentLayer is None or self._tableModel is None:
+            return None
+        if (self.chkExportSelected.isChecked()
+                and not self._filterProxy.all_selected()):
+            fids = self._get_selected_fids()
+            if not fids:
+                QMessageBox.information(
+                    self, title, self.tr('Select rows in the table.')
+                )
+                return None
+            return fids
+        fids = self._visible_fids()
+        if not fids:
+            QMessageBox.information(
+                self, title, self.tr('There are no rows to export.')
+            )
+            return None
+        return fids
+
+    def _export_csv(self):
+        title = self.tr('Export CSV')
+        layer = self._currentLayer
+        fids = self._export_fids(title)
+        if not fids:
+            return
+        field_indexes = self._visible_field_indexes()
+        if not field_indexes:
+            return
+        path = table_export.ask_csv_path(self, layer.name())
+        if path is None:
+            return
+        fields = layer.fields()
+        headers = [fields.at(i).name() for i in field_indexes]
+        progress = table_export.Progress(self, title)
+        try:
+            rows = self._text_rows(fids, field_indexes, progress, 0.0, 0.5)
+            progress.phase(
+                self.tr('Writing to the file...'), len(fids), 0.5, 1.0
+            )
+            count = table_export.write_csv(self, path, headers, rows, progress)
+        except table_export.Canceled:
+            self.iface.messageBar().pushInfo(
+                title, self.tr('Export canceled.')
+            )
+            return
+        finally:
+            progress.close()
+        if count is not None:
+            self.iface.messageBar().pushSuccess(
+                title,
+                self.tr('Exported {0} rows to {1}.').format(
+                    f'{count:,}', os.path.basename(path)
+                ),
+            )
+
+    def _export_gpkg(self):
+        title = self.tr('Export GPKG')
+        layer = self._currentLayer
+        fids = self._export_fids(title)
+        if not fids:
+            return
+        target = table_export.ask_gpkg_target(
+            self, layer.name(), protect=[layer]
+        )
+        if target is None:
+            return
+        progress = table_export.Progress(self, title)
+        try:
+            done = table_export.write_gpkg(self, layer, fids, target, progress)
+        except table_export.Canceled:
+            self.iface.messageBar().pushInfo(
+                title, self.tr('Export canceled.')
+            )
+            return
+        finally:
+            progress.close()
+        if done:
+            self.iface.messageBar().pushSuccess(
+                title, table_export.gpkg_done_text(target, *done)
+            )
+
+    @staticmethod
+    def _value_text_function(layer, field_index):
+        """値を表の表示と同じ文字にする関数（列ごとに1回だけ用意する）。"""
+        null_text = QgsApplication.nullRepresentation()
+        field = layer.fields().at(field_index)
+        setup = layer.editorWidgetSetup(field_index)
+        if setup.type() not in ('', 'TextEdit'):
+            formatter = QgsApplication.fieldFormatterRegistry().fieldFormatter(
+                setup.type()
+            )
+            config = setup.config()
+            cache = formatter.createCache(layer, field_index, config)
+
+            def formatted(value):
+                return formatter.representValue(
+                    layer, field_index, config, cache, value
+                )
+            return formatted
+
+        def plain(value):
+            if value is None:
+                return null_text
+            if isinstance(value, (str, int)) and not isinstance(value, bool):
+                return str(value)
+            return field.displayString(value)
+        return plain
 
     def _on_filter_selection_changed(self):
         if self._syncing_selection:
@@ -1478,6 +2016,7 @@ class CompartmentCompassWindow(QWidget):
                     self._syncing_selection = False
         if sip.isdeleted(self):
             return  # 読み込み前の画面処理中にパネルが削除された
+        self._set_all_rows_selected(False)
         # 検索行(filterTbl)をクリックした場合も、逆方向として下テーブル側の
         # ハイライトを解除する。clearSelection()だけだとcurrentIndexが残り、
         # 非アクティブ状態の薄い塗りとして見えてしまう＋Infoタブが古い地物の
@@ -1508,6 +2047,8 @@ class CompartmentCompassWindow(QWidget):
     def _on_table_selection_changed(self, *_args):
         if self._syncing_selection:
             return
+        # マスを選んだら全選択（Ctrl+A）は終わる
+        self._set_all_rows_selected(False)
         # 下テーブルをクリックした場合も、矢印キーでの移動と同様に検索行側の
         # ハイライトを解除する（別々のテーブルに見えて、実際は1つの表として
         # 扱いたいため）。clearSelection()だけだとcurrentIndexが残るため、
@@ -1643,71 +2184,40 @@ class CompartmentCompassWindow(QWidget):
             return
         try:
             layer.selectionChanged.connect(self._on_layer_selection_changed)
+            layer.afterCommitChanges.connect(self._on_layer_committed)
+            layer.editingStarted.connect(self._on_layer_editing_started)
+            layer.editingStopped.connect(self._on_layer_editing_stopped)
         except RuntimeError:
             pass  # レイヤーが接続直前に削除された場合のみ発生
 
     def _disconnect_selection_signal(self, layer):
         if layer is None:
             return
-        try:
-            layer.selectionChanged.disconnect(self._on_layer_selection_changed)
-        except (TypeError, RuntimeError):
-            pass  # 未接続、または削除済みレイヤーの場合
+        for signal, slot in (
+            (layer.selectionChanged, self._on_layer_selection_changed),
+            (layer.afterCommitChanges, self._on_layer_committed),
+            (layer.editingStarted, self._on_layer_editing_started),
+            (layer.editingStopped, self._on_layer_editing_stopped),
+        ):
+            try:
+                signal.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass  # 未接続、または削除済みレイヤーの場合
 
     def _on_layer_selection_changed(self, *_args):
-        # テーブル操作由来（_syncing_selection中）の選択変更でも、ボタンの
-        # 押せる/押せないは更新する。
+        # 地図の選択はフィーチャーの選択で、表へは写さない（表に出すときは
+        # 「選択で絞り込み」を使う）。ボタンの押せる/押せない・文字だけ更新する。
         self._update_selection_filter_button()
-        if self._syncing_selection:
-            return
-        # ここに来るのは地図側（テーブル操作以外）での選択変更。選択で絞り込み
-        # 中なら解除する（テーブル側の行選択・検索行の操作では解除しない）。
-        if self._selectionFilterFids is not None:
-            self._selectionFilterFids = None
-            self._apply_matching_fids(
-                self._columnMatchedFids, reduce_selection=False
-            )
-            self._update_count_label()
-            self._update_selection_filter_button()
-        # 検索行にいた場合は、その列のままtbl側へ移る（↓キーでの移動と同じ）。
-        self._sync_table_selection_from_layer(
-            column=self._current_filter_model_column()
-        )
-        if self.tbl.selectionModel().hasSelection():
-            self._release_filter_row()
 
-    def _current_filter_model_column(self):
-        if not self.filterTbl.currentIndex().isValid():
-            return None
-        visual_col = self.filterTbl.currentColumn()
-        if 0 <= visual_col < len(self._modelColumnOrder):
-            return self._modelColumnOrder[visual_col]
-        return None
+    def _on_layer_committed(self):
+        # 判定用レイヤー（メモリーレイヤーでは複製した時点の中身）を作り直す
+        self._judgeLayer = None
 
-    def _release_filter_row(self):
-        # 地図側で選択した場合も、テーブルの行をクリックした時と同様に検索行の
-        # ハイライトを解除する。フォーカスが検索行（編集中のセルを含む）に
-        # 残っていればtblへ移す。先にフォーカスを移すことで、編集中の検索
-        # セルは通常どおり確定してから閉じる。
-        focus = QApplication.focusWidget()
-        if focus is not None and (
-            focus is self.filterTbl or self.filterTbl.isAncestorOf(focus)
-        ):
-            self.tbl.setFocus()
-        self._syncing_selection = True
-        try:
-            self.filterTbl.clearSelection()
-            self.filterTbl.selectionModel().clearCurrentIndex()
-        finally:
-            self._syncing_selection = False
-
-    def _sync_table_selection_from_layer(
-        self, scroll=True, column=None, refresh_map=True
-    ):
+    def _select_table_rows(self, selected_ids, scroll=True, column=None):
+        """指定したfidの行を表で選んだ状態にする（地図の選択は変えない）。"""
         layer = self._currentLayer
         if layer is None or self._tableModel is None:
             return
-        selected_ids = layer.selectedFeatureIds()
         self._syncing_selection = True
         try:
             selection_model = self.tbl.selectionModel()
@@ -1789,8 +2299,6 @@ class CompartmentCompassWindow(QWidget):
                 )
         finally:
             self._syncing_selection = False
-        if refresh_map:
-            self._refresh_layer_selection(layer)
         self._update_info_tab()
 
     def _refresh_layer_selection(self, layer):
@@ -1882,10 +2390,16 @@ class CompartmentCompassWindow(QWidget):
         self._prevActiveFilters = {}
         self._prevMatchedFids = None
         self._columnMatchedFids = None
+        self._columnSubset = None
+        self._set_all_rows_selected(False)
         # レイヤー切替・列設定の変更など、絞り込みをリセットする場面では
         # 選択で絞り込みも解除する。
         self._selectionFilterFids = None
         self._filterDebounceTimer.stop()
+        # レイヤーのフィルターも外す（レイヤー切替では切替前に外してある）
+        self._layerFilterUnavailable = False
+        if self._restore_layer_filter():
+            self._refresh_layer_selection(self._currentLayer)
 
     def _ordered_layer_fields(self, layer):
         # 表示順: 表示 → 情報（後列） → 非表示（非表示列は末尾でよい、どうせ隠れる）
@@ -2107,6 +2621,9 @@ class CompartmentCompassWindow(QWidget):
             self._layerCache.setCacheGeometry(False)
             self._tableModel = QgsAttributeTableModel(self._layerCache)
             self._tableModel.loadLayer()
+            self._tableLoadedUnderLeftoverFilter = (
+                layer.customProperty(_PROP_APPLIED_SUBSET_HASH) is not None
+            )
             self._filterProxy.setSourceModel(self._tableModel)
 
             self._apply_table_column_layout(layer, reset_filters=False)
@@ -2161,6 +2678,9 @@ class CompartmentCompassWindow(QWidget):
 
     def _update_count_label(self):
         layer = self._currentLayer
+        can_export = layer is not None and self._tableModel is not None
+        self.btnExportCsv.setEnabled(can_export)
+        self.btnExportGpkg.setEnabled(can_export)
         if layer is None:
             self.lblCount.setText('')
             return
@@ -2173,7 +2693,10 @@ class CompartmentCompassWindow(QWidget):
             text = self.tr('{0} features (filtered by selection)')
         else:
             text = self.tr('{0} features')
-        self.lblCount.setText(text.format(row_count))
+        text = text.format(row_count)
+        if self._layerFilterUnavailable:
+            text += ' ' + self.tr('(map not filtered)')
+        self.lblCount.setText(text)
 
     # -- 選択で絞り込み -------------------------------------------------
 
@@ -2185,30 +2708,45 @@ class CompartmentCompassWindow(QWidget):
             )
         except RuntimeError:
             has_selection = False  # レイヤーのC++実体が削除済み
-        # 絞り込み中は、選択が無くても解除のために押せるままにする。
+        filtering = self._selectionFilterFids is not None
+        # 選択があれば押すと絞り込む（絞り込み中なら重ねる）。選択が無く、
+        # 選択で絞り込み中なら、押すと解除する。
+        if filtering and not has_selection:
+            self.btnSelectionFilter.setText(self.tr('Clear selection filter'))
+        else:
+            self.btnSelectionFilter.setText(self.tr('Filter by selection'))
         self.btnSelectionFilter.setEnabled(
             self._tableModel is not None
-            and (self._selectionFilterFids is not None or has_selection)
+            and not self._filter_locked()
+            and (filtering or has_selection)
         )
 
     def _on_selection_filter_clicked(self):
         layer = self._currentLayer
-        if layer is None or self._tableModel is None:
+        if (
+            layer is None
+            or self._tableModel is None
+            or self._filter_locked()
+        ):
             return
         if not self._flush_pending_filters():
             return
-        if self._selectionFilterFids is not None:
+        fids = set(layer.selectedFeatureIds())
+        if fids:
+            if self._selectionFilterFids is not None:
+                fids &= self._selectionFilterFids
+            self._selectionFilterFids = fids
+        elif self._selectionFilterFids is not None:
             self._selectionFilterFids = None
         else:
-            fids = set(layer.selectedFeatureIds())
-            if not fids:
-                return
-            self._selectionFilterFids = fids
-        self._apply_combined_filter()
+            return
+        # 選択は絞り込みに使ったので、地図・表とも選択の無い状態にする
+        # （続けて選べば重ねて絞り込み、選ばずに押せば解除）。
+        self._apply_combined_filter(keep_selection=False)
         self._update_count_label()
         self._update_selection_filter_button()
 
-    def _apply_combined_filter(self):
+    def _apply_combined_filter(self, keep_selection=True):
         # 検索行の条件（_columnMatchedFids）と選択で絞り込み（_selectionFilterFids）
         # はANDで組み合わせる。どちらもNoneなら絞り込み無し。
         fids = self._columnMatchedFids
@@ -2217,49 +2755,163 @@ class CompartmentCompassWindow(QWidget):
             fids = (
                 set(selection_fids) if fids is None else fids & selection_fids
             )
-        self._apply_matching_fids(fids)
+        self._apply_matching_fids(fids, keep_selection=keep_selection)
 
-    def _apply_matching_fids(self, fids, reduce_selection=True):
-        # 絞り込みの反映（set_matching_fids→invalidate()）でテーブルの選択は
-        # すべて消える。そのまま選択変更が地図へ伝わると地図の選択まで消える
-        # ため、伝播を止めてから、地図の選択のうち絞り込み後も見えている地物
-        # だけを残して選び直す（見えなくなった地物は地図の選択からも外す。
-        # invalidateFilter()を使っていた時と同じ結果）。選択が減った場合は、
-        # 当時と同じく残った選択へズーム（またはパン）する。
-        # reduce_selection=Falseは地図側で選び直した直後用（地図の選択は
-        # ユーザーが今決めたものなので、絞り込みに合わせて減らさない）。
+    def _apply_matching_fids(self, fids, keep_selection=True):
+        # 絞り込みを表とレイヤーのフィルターの両方にかける。
+        # 表の絞り込み（set_matching_fids→invalidate()）で表の選択は消え、
+        # レイヤーのフィルターを変えると地図の選択も消える。keep_selectionなら、
+        # どちらも絞り込み後に残る地物だけを選び直す。地図の選択が減った場合は、
+        # 残った選択へズーム（またはパン）する。
         layer = self._currentLayer
+        # 全選択（Ctrl+A）は、絞り込みが変わったら終える（ゆるめると新しく
+        # 出てくる行は選ばれていないため）。地図の選択は下で残る分だけ残る。
+        self._set_all_rows_selected(False)
+        table_fids = self._get_selected_fids() if keep_selection else []
+        map_fids = (
+            layer.selectedFeatureIds()
+            if layer is not None and keep_selection
+            else []
+        )
         previous_syncing = self._syncing_selection
         self._syncing_selection = True
         selection_reduced = False
+        map_changed = False
         try:
-            # 表の選択は後で地図の選択から選び直すため、invalidate()の前に
-            # 通知なしで捨てておく。選択を残したままだと、invalidate()が選択中の
-            # セルを1つずつ付け替えるため10万件選択で約1.2秒かかった。
+            # invalidate()の前に表の選択を通知なしで捨てておく。選択を残した
+            # ままだと、invalidate()が選択中のセルを1つずつ付け替えるため
+            # 10万件選択で約1.2秒かかった。
             self.tbl.selectionModel().reset()
             self._filterProxy.set_matching_fids(fids)
             if layer is None:
                 return
-            selected_ids = layer.selectedFeatureIds()
-            if reduce_selection and fids is not None and selected_ids:
-                kept = [fid for fid in selected_ids if fid in fids]
-                if len(kept) != len(selected_ids):
-                    layer.selectByIds(kept)
-                    selection_reduced = True
+            map_changed = self._apply_layer_filter()
+            kept = [fid for fid in map_fids if fids is None or fid in fids]
+            if set(layer.selectedFeatureIds()) != set(kept):
+                layer.selectByIds(kept)
+                map_changed = True
+            selection_reduced = bool(kept) and len(kept) != len(map_fids)
         finally:
             self._syncing_selection = previous_syncing
-        # 地図の選択が変わらないなら地図は描き直さない（入力のたびに描画を
-        # やり直させない）。
-        self._sync_table_selection_from_layer(
-            scroll=False, refresh_map=selection_reduced
+        self._select_table_rows(
+            [fid for fid in table_fids if fids is None or fid in fids],
+            scroll=False,
         )
         # 行数（行番号の桁数）が変わっても縦スクロールの範囲が変わらない場合は
         # rangeChangedが来ないため、ここでも行番号の幅を合わせる。
         self._sync_row_header_width()
+        # 地図が変わらないなら描き直さない（入力のたびに描画をやり直させない）。
+        if map_changed:
+            self._refresh_layer_selection(layer)
         if selection_reduced:
             self._zoom_to_selection(
                 layer, pan_only=self.chkDisableZoom.isChecked()
             )
+
+    # -- レイヤーのフィルター -------------------------------------------
+
+    def _apply_layer_filter(self):
+        """今の絞り込み（検索行・選択で絞り込み）をレイヤーのフィルターにする。
+
+        元からあったフィルターとはANDで重ねる。かけられない場合（地物IDで
+        絞り込めないデータ、フィルターが通らない書き方）は、地図には何も
+        かけず表だけで絞り込む（件数表示に書き添える）。
+        戻り値: レイヤーのフィルターを変えたらTrue。
+        """
+        layer = self._currentLayer
+        if layer is None or layer.isEditable():
+            return False  # 編集中は変えられない（絞り込みも固定している）
+        parts = []
+        unavailable = False
+        if self._columnSubset is False:
+            unavailable = True
+        elif self._columnSubset is not None:
+            parts.append(self._columnSubset)
+        if self._selectionFilterFids is not None:
+            selection_subset = _fid_subset(layer, self._selectionFilterFids)
+            if selection_subset is None:
+                unavailable = True
+            else:
+                parts.append(selection_subset)
+        self._layerFilterUnavailable = unavailable
+        if unavailable or not parts:
+            return self._restore_layer_filter()
+
+        original = self._original_subset(layer)
+        if original:
+            parts.insert(0, original)
+        subset = ' AND '.join(f'({part})' for part in parts)
+        if layer.subsetString() == subset:
+            return False
+        if not layer.setSubsetString(subset):
+            # データの種類がこの書き方に対応していない等。地図には何もかけない。
+            self._layerFilterUnavailable = True
+            self._restore_layer_filter()
+            if layer.subsetString() != original:
+                layer.setSubsetString(original)
+            return True
+        self._filteredLayer = layer
+        self._originalSubset = original
+        self._appliedSubset = subset
+        layer.setCustomProperty(_PROP_ORIGINAL_SUBSET, original)
+        layer.setCustomProperty(
+            _PROP_APPLIED_SUBSET_HASH, _subset_hash(subset)
+        )
+        return True
+
+    def _original_subset(self, layer):
+        # プラグインがかける前のフィルター（利用者が自分でかけていたもの）
+        if self._filteredLayer is layer and self._appliedSubset is not None:
+            if layer.subsetString() == self._appliedSubset:
+                return self._originalSubset
+            # 絞り込み中に利用者がフィルターを変えた。それを元のフィルター
+            # として扱い直す（判定用レイヤーも作り直す）。
+            self._judgeLayer = None
+        return layer.subsetString()
+
+    def _restore_layer_filter(self, leaving=False):
+        """プラグインがかけたフィルターを外し、元のフィルターへ戻す。
+
+        編集中は戻せない。leaving（パネルからレイヤーを外す・プラグインの
+        終了）なら編集が終わったときに戻す。そうでなければ何もしない
+        （絞り込みは固定中で、編集を終えたときにかけ直す）。
+        戻り値: レイヤーのフィルターを変えたらTrue。
+        """
+        layer = self._filteredLayer
+        if layer is None:
+            return False
+        try:
+            if sip.isdeleted(layer):
+                self._forget_layer_filter()
+                return False
+            if layer.isEditable():
+                if leaving:
+                    restore_plugin_layer_filter_when_editing_ends(layer)
+                    self._forget_layer_filter()
+                return False
+            changed = restore_plugin_layer_filter(layer)
+        except RuntimeError:
+            changed = False  # レイヤーのC++実体が削除済み
+        self._forget_layer_filter()
+        return changed
+
+    def _forget_layer_filter(self):
+        self._filteredLayer = None
+        self._originalSubset = None
+        self._appliedSubset = None
+
+    def _judge_layer(self):
+        """検索の判定に使うレイヤー（元のフィルターだけの複製）。"""
+        layer = self._currentLayer
+        if self._judgeLayer is None and layer is not None:
+            judge = layer.clone()
+            if judge is None or not judge.isValid():
+                return layer  # 複製できない場合は本体で判定する
+            judge.setSubsetString(self._original_subset(layer))
+            self._judgeLayer = judge
+        return self._judgeLayer
+
+    # -- 検索行の絞り込み -----------------------------------------------
 
     def _recompute_filter_matches(self):
         # filterAcceptsRow内でindex.data()を行数分×列数分呼ぶと、大規模レイヤーで
@@ -2274,6 +2926,7 @@ class CompartmentCompassWindow(QWidget):
         if layer is None or not self._activeFilters:
             self.filterProgressBar.hide()
             self._columnMatchedFids = None
+            self._columnSubset = None
             self._apply_combined_filter()
             return
 
@@ -2289,6 +2942,7 @@ class CompartmentCompassWindow(QWidget):
         if not checks:
             self.filterProgressBar.hide()
             self._columnMatchedFids = None
+            self._columnSubset = None
             self._apply_combined_filter()
             return
 
@@ -2298,40 +2952,71 @@ class CompartmentCompassWindow(QWidget):
         if not self._search_still_current(layer, generation):
             return
 
-        # 列ごとに、値の一覧から一致する値を求めて式にする（_value_filter_expression）。
+        # 判定は、レイヤーのフィルター（前の絞り込み）がかかっていない判定用
+        # レイヤーで行う。条件をゆるめたときに、外れていた地物も判定するため。
+        source = self._judge_layer()
+        fields = layer.fields()
+        sql = _subset_is_sql(layer)
+        # 列ごとに、値の一覧から一致する値を求めて式にする（_matching_values）。
         # 式にできない列だけ、従来どおり全件を読んで1件ずつ判定する。
+        # レイヤーのフィルターには、データにある列の条件だけを書ける。結合・
+        # 計算の列や式にできない列があるときは、一致した地物IDの一覧で書く。
         expressions = []
+        subset_parts = []
+        needs_fid_subset = False
         scan_checks = []
         no_match = False
         for field_index, text, use_numeric in checks:
-            expression = _value_filter_expression(
-                layer, field_index, text, use_numeric
-            )
-            if expression is None:
+            result = _matching_values(source, field_index, text, use_numeric)
+            if result is None:
                 scan_checks.append((field_index, text, use_numeric))
-            elif not expression:
+                needs_fid_subset = True
+                continue
+            values, null_matched = result
+            if not values and not null_matched:
                 no_match = True
                 break
+            field_name = fields.at(field_index).name()
+            expressions.append(
+                f'({_values_condition(field_name, values, null_matched)})'
+            )
+            if fields.fieldOrigin(field_index) == Qgis.FieldOrigin.Provider:
+                subset_parts.append(
+                    _values_condition(
+                        field_name, values, null_matched, sql=sql
+                    )
+                )
             else:
-                expressions.append(f'({expression})')
+                needs_fid_subset = True
 
         matched = set()
         if not no_match:
             matched = self._collect_matching_fids(
-                layer, expressions, scan_checks, generation
+                layer, source, expressions, scan_checks, generation
             )
             if matched is None:
                 return  # 中止（後から始まった検索・切替後の処理に任せる）
+
+        if no_match:
+            column_subset = _MATCH_NOTHING
+        elif needs_fid_subset:
+            column_subset = _fid_subset(layer, matched)
+            if column_subset is None:
+                column_subset = False  # 地図にはかけられない
+        else:
+            column_subset = ' AND '.join(f'({p})' for p in subset_parts)
 
         self.filterProgressBar.hide()
         self._prevActiveFilters = dict(self._activeFilters)
         self._prevMatchedFids = matched
         self._columnMatchedFids = matched
+        self._columnSubset = column_subset
         self._apply_combined_filter()
 
     def _collect_matching_fids(
-        self, layer, expressions, scan_checks, generation
+        self, layer, source, expressions, scan_checks, generation
     ):
+        # sourceは判定用レイヤー。layerは中止の判定（レイヤーの切替）に使う。
         # 途中で中止した場合はNoneを返す（_search_still_current）。
         request = QgsFeatureRequest()
         request.setFlags(QgsFeatureRequest.Flag.NoGeometry)
@@ -2362,7 +3047,7 @@ class CompartmentCompassWindow(QWidget):
             total = (
                 len(self._prevMatchedFids)
                 if can_narrow_from_previous
-                else layer.featureCount()
+                else source.featureCount()
             )
         # 式で絞る場合は件数が事前に分からないため、busy表示のままにする。
         if total:
@@ -2373,7 +3058,7 @@ class CompartmentCompassWindow(QWidget):
 
         matched = set()
         processed = 0
-        for feature in layer.getFeatures(request):
+        for feature in source.getFeatures(request):
             ok = True
             for field_index, text, use_numeric in scan_checks:
                 value = feature.attribute(field_index)
@@ -2406,10 +3091,11 @@ class CompartmentCompassWindow(QWidget):
             and self._filterGeneration == generation
         )
 
-    # -- Settingタブ ---------------------------------------------------
+    # -- 設定（モーダル） ----------------------------------------------
 
-    def _build_setting_tab(self):
-        layout = QVBoxLayout(self.tabSetting)
+    def _build_setting_page(self):
+        layout = QVBoxLayout(self.settingPage)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         container = QWidget()
         containerLayout = QVBoxLayout(container)
@@ -2429,11 +3115,10 @@ class CompartmentCompassWindow(QWidget):
 
         containerLayout.addStretch(1)
 
-        # Settingタブも項目数が多いと縦に長くなるため、Infoタブと同様に
-        # スクロール領域に収めてタブ全体の最小高さを抑える。QScrollAreaは
+        # 項目数が多いと縦に長くなるため、スクロール領域に収める。QScrollAreaは
         # 中身の幅を無視して縮むため、幅の最小値だけは中身のsizeHintで
-        # 明示的に固定する。左パネルの最小幅はこのSettingタブの幅で決まる
-        # （_update_left_min_width、言語切替のたびに測り直す）。
+        # 明示的に固定する（_update_setting_min_width、言語切替のたびに
+        # 測り直す）。
         scrollArea = QScrollArea()
         scrollArea.setWidgetResizable(True)
         scrollArea.setFrameShape(QFrame.Shape.NoFrame)
@@ -2445,8 +3130,104 @@ class CompartmentCompassWindow(QWidget):
         for combo in self.infoFieldCombos:
             combo.currentIndexChanged.connect(self._update_info_tab)
 
-    def _build_info_tab(self):
-        layout = QVBoxLayout(self.tabInfo)
+    def _open_setting_dialog(self):
+        self._update_setting_min_width()
+        self._settingDialog.adjustSize()
+        self._settingDialog.exec()
+
+    def _build_setting_dialog(self):
+        dialog = QDialog(self)
+        dialog.setModal(True)
+        dialog.setWindowTitle(self.tr('Setting'))
+        # 別の窓にはパネルの文字の大きさが届かないため渡す（ui_fonts）
+        use_plugin_font(dialog)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(self.settingPage)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return dialog
+
+    # -- Tips（前に出したまま使える窓） -------------------------------
+
+    def _build_tips_window(self):
+        # 親をパネルにしたモーダルでない窓。パネル（別ウィンドウのときはその窓）
+        # より前に出たまま、表や地図を操作しながら見られる。
+        window = QDialog(self)
+        window.setModal(False)
+        window.setWindowTitle(self.tr('Tips'))
+        use_plugin_font(window)
+        layout = QVBoxLayout(window)
+        layout.addWidget(self.tipsPage)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(window.close)
+        layout.addWidget(buttons)
+        # 閉じたときの位置・大きさを覚え、次に開いたときに戻す
+        window.finished.connect(self._save_tips_geometry)
+        self._tipsWindowSized = False
+        return window
+
+    def _save_tips_geometry(self, *_args):
+        QSettings().setValue(
+            'compartment_compass/tips_geometry',
+            self._tipsWindow.saveGeometry(),
+        )
+
+    def _tips_default_size(self):
+        """スクロールバーが出ない最小の大きさ（Tipsの窓の既定）。
+
+        文を折り返すほど細くできるが縦に長くなるため、余計な折り返しが
+        出ない一番狭い幅（十分広いときと同じ高さで収まる最小の幅）を探し、
+        その幅で中身がちょうど収まる高さにする。スクロール領域は中身の大きさを
+        目安に使わないため、中身を測って、スクロール領域の外（閉じるボタン・
+        余白）の分を足す。文字の大きさ（ui_fonts）が当たった後に測る。
+        """
+        window = self._tipsWindow
+        window.ensurePolished()
+        content = self._tipsContainer
+        content.ensurePolished()
+
+        def height_for(width):
+            height = content.heightForWidth(width)
+            return height if height >= 0 else content.sizeHint().height()
+
+        low = content.minimumSizeHint().width()
+        high = max(low, 2000)
+        target = height_for(high)
+        while low < high:
+            middle = (low + high) // 2
+            if height_for(middle) <= target:
+                high = middle
+            else:
+                low = middle + 1
+        margins = window.layout().contentsMargins()
+        outside = (
+            window.sizeHint().height() - self.tipsPage.sizeHint().height()
+        )
+        return (
+            low + margins.left() + margins.right(),
+            target + outside,
+        )
+
+    def _show_tips_window(self):
+        if not self._tipsWindowSized:
+            # 初めて開くとき、前に閉じた位置・大きさに戻す。覚えていなければ
+            # スクロールバーが出ない最小の大きさにする。
+            geometry = QSettings().value(
+                'compartment_compass/tips_geometry', None
+            )
+            if not geometry or not self._tipsWindow.restoreGeometry(geometry):
+                self._tipsWindow.resize(*self._tips_default_size())
+            self._tipsWindowSized = True
+        self._tipsWindow.show()
+        self._tipsWindow.raise_()
+        self._tipsWindow.activateWindow()
+
+    # -- 情報 -----------------------------------------------------------
+
+    def _build_info_page(self):
+        layout = QVBoxLayout(self.infoPage)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         # 修正前の内容（ID行＋Info fields 6行）をそのまま、タイトル無しの
         # グループひとつにまとめて囲む。
@@ -2615,8 +3396,9 @@ class CompartmentCompassWindow(QWidget):
             row.addWidget(valueLabel, 1)
             self.infoAllFieldsLayout.addLayout(row)
 
-    def _build_tips_tab(self):
-        layout = QVBoxLayout(self.tabTips)
+    def _build_tips_page(self):
+        layout = QVBoxLayout(self.tipsPage)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         container = QWidget()
         containerLayout = QVBoxLayout(container)
@@ -2624,15 +3406,14 @@ class CompartmentCompassWindow(QWidget):
         self._build_tips_group(containerLayout)
         containerLayout.addStretch(1)
 
-        # 説明文・例一覧が多いと縦に長くなるため、Info/Settingタブと同様に
-        # スクロール領域に収めてタブ全体の最小高さを抑える。幅の最小値は
-        # 付けない（左パネルの最小幅はSettingタブで決める。Settingより狭い
-        # ときは横にスクロールする）。
+        # 説明文・例一覧が多いと縦に長くなるため、スクロール領域に収める。
+        # 幅の最小値は付けない（窓を狭くしたときは横にスクロールする）。
         scrollArea = QScrollArea()
         scrollArea.setWidgetResizable(True)
         scrollArea.setFrameShape(QFrame.Shape.NoFrame)
         scrollArea.setWidget(container)
         layout.addWidget(scrollArea)
+        self._tipsContainer = container
 
     def _build_tips_group(self, parent_layout):
         self.tipsGroup = QGroupBox(self.tr('Tips'))
@@ -2690,13 +3471,15 @@ class CompartmentCompassWindow(QWidget):
         dialog = ColumnConfigDialog(field_names, self._column_config, self)
         if dialog.exec() == ColumnConfigDialog.DialogCode.Accepted:
             self._column_config = dialog.get_config()
+            # 列の並べ直しで表の選択が消えるため、選んでいた行を後で選び直す
+            table_fids = self._get_selected_fids()
             previous_syncing = self._syncing_selection
             self._syncing_selection = True
             try:
                 self._apply_table_column_layout(layer)
             finally:
                 self._syncing_selection = previous_syncing
-            self._sync_table_selection_from_layer()
+            self._select_table_rows(table_fids)
             self._refresh_setting_combos(layer)
             self._save_state()
 

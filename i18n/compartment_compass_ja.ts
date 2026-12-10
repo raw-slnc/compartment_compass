@@ -75,6 +75,66 @@
 <context>
     <name>CompartmentCompassWindow</name>
     <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Copy</source>
+        <translation>コピー</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Making text...</source>
+        <translation>文字にしています…</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Reading features...</source>
+        <translation>地物を読んでいます…</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Writing to the file...</source>
+        <translation>ファイルに書いています…</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Export canceled.</source>
+        <translation>書き出しを中止しました。</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Export CSV</source>
+        <translation>CSVで書き出す</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Export GPKG</source>
+        <translation>GPKGに書き出す</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Selected rows only</source>
+        <translation>選んだ行だけ</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Off: export all filtered rows. On: export only the rows selected in the table.</source>
+        <translation>オフ：絞り込んだ行をすべて書き出します。オン：表で選んだ行だけを書き出します。</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Select rows in the table.</source>
+        <translation>表で行を選んでください。</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>There are no rows to export.</source>
+        <translation>書き出す行がありません。</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Exported {0} rows to {1}.</source>
+        <translation>{0} 行を {1} に書き出しました。</translation>
+    </message>
+    <message>
         <location filename="../panel_widget.py" line="634"/>
         <source>Disable zoom on selection</source>
         <translation>選択時のズームを無効化</translation>
@@ -205,6 +265,26 @@
         <translation>選択で絞り込み</translation>
     </message>
     <message>
+        <source>Search tips</source>
+        <translation>検索の書き方（Tips）</translation>
+    </message>
+    <message>
+        <source>Settings</source>
+        <translation>設定</translation>
+    </message>
+    <message>
+        <source>Clear selection filter</source>
+        <translation>選択の絞り込みを解除</translation>
+    </message>
+    <message>
+        <source>(map not filtered)</source>
+        <translation>（地図には未反映）</translation>
+    </message>
+    <message>
+        <source>The filter is fixed while editing.</source>
+        <translation>編集中は絞り込みを変えられません。</translation>
+    </message>
+    <message>
         <location filename="../panel_widget.py" line="1979"/>
         <source>Processing... this may take a while for large layers</source>
         <translation>処理中...件数によっては時間がかかります</translation>
@@ -277,6 +357,164 @@ Numeric columns: comma-separated comparisons (&gt;, &gt;=, &lt;, &lt;=, ==, !=),
         <location filename="../panel_widget.py" line="1807"/>
         <source>Less than 100, or 500 or more</source>
         <translation>100未満、または500以上</translation>
+    </message>
+</context>
+<context>
+    <name>TableExport</name>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Cancel</source>
+        <translation>中止</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Reading features...</source>
+        <translation>地物を読んでいます…</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Writing to the file...</source>
+        <translation>ファイルに書いています…</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Reading the existing layer...</source>
+        <translation>書き出し先のレイヤーを読んでいます…</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Check that the file is not open in another program (another QGIS, Excel, etc.) and is not being synced (Nextcloud, OneDrive, etc.).</source>
+        <translation>ほかのソフト（別の QGIS・Excel など）で開いていないか、同期ソフト（Nextcloud・OneDrive など）が同期中でないかを確かめてください。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Export CSV</source>
+        <translation>CSVで書き出す</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Export GPKG</source>
+        <translation>GPKGに書き出す</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Could not write the file.</source>
+        <translation>書き出せませんでした。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Browse...</source>
+        <translation>参照…</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>File</source>
+        <translation>ファイル</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Layer name</source>
+        <translation>レイヤー名</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>New</source>
+        <translation>新規</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Append</source>
+        <translation>追加</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Add the rows to a layer exported from the same table. Rows that are already there are skipped.</source>
+        <translation>同じ表から書き出したレイヤーに行を足します。すでにあるものは飛ばします。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Overwrite</source>
+        <translation>上書き</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Replace the contents of the layer with these rows.</source>
+        <translation>そのレイヤーの中身を、書き出す行で置き換えます。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Mode</source>
+        <translation>書き出し方</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>GPKG file</source>
+        <translation>GPKG ファイル</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Enter a file and a layer name.</source>
+        <translation>ファイルとレイヤー名を入れてください。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Could not read {0}.</source>
+        <translation>{0} を読めませんでした。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>&quot;{0}&quot; is the layer being exported, so it cannot be appended to or overwritten. Use another name.</source>
+        <translation>「{0}」は書き出し元のレイヤーなので、追加・上書きできません。名前を変えてください。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>&quot;{0}&quot; is being edited in the project. Save or stop editing, then export again.</source>
+        <translation>「{0}」はプロジェクトで編集中です。編集を保存するか終えてから、もう一度書き出してください。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Replace the contents of &quot;{0}&quot; with these rows?</source>
+        <translation>「{0}」の中身を、書き出す行で置き換えます。よろしいですか？</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Export failed.</source>
+        <translation>書き出しに失敗しました。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Could not open &quot;{0}&quot;.</source>
+        <translation>「{0}」を開けませんでした。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>The columns of &quot;{0}&quot; do not match, so the rows cannot be appended. Append only to a layer exported from the same table.</source>
+        <translation>「{0}」とは列がそろっていないため、追加できません。同じ表から書き出したレイヤーにだけ追加できます。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Could not add the rows.</source>
+        <translation>行を足せませんでした。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Appended {0} features to &quot;{1}&quot; in {2}.</source>
+        <translation>{0} 件を {2} の「{1}」に追加しました。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Overwrote &quot;{1}&quot; in {2} with {0} features.</source>
+        <translation>{2} の「{1}」を {0} 件で上書きしました。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>Exported {0} features to &quot;{1}&quot; in {2}.</source>
+        <translation>{0} 件を {2} の「{1}」に書き出しました。</translation>
+    </message>
+    <message>
+        <location filename="../table_export.py" line="0"/>
+        <source>({0} features already there were skipped.)</source>
+        <translation>（すでにある {0} 件は飛ばしました）</translation>
     </message>
 </context>
 </TS>
