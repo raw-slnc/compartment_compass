@@ -580,6 +580,8 @@ class CompartmentCompassWindow(QWidget):
         self._modelColToFieldIndex = {}  # モデル上の列番号→layer.fields()のインデックス
         self._layerCache = None
         self._tableModel = None
+        # 表のモデルが読み直された回数（レイヤーのフィルターに追従したかを見る）
+        self._tableModelResets = 0
         self._filterProxy = _ColumnFilterProxyModel(self)
         self._filterDebounceTimer = QTimer(self)
         self._filterDebounceTimer.setSingleShot(True)
@@ -639,19 +641,14 @@ class CompartmentCompassWindow(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
 
-        top = QHBoxLayout()
-        top.addStretch(1)
+        # 表示のオプション。表の上のボタンと同じ行の右端に置く（下の exportRow）。
         # 左パネル（レイヤー・情報）を閉じて表を広く使う。分割線で0まで
         # 畳んだときもチェックが付く（_on_splitter_moved）。
         self.chkCollapseLeft = QCheckBox(self.tr('Close left panel'))
-        top.addWidget(self.chkCollapseLeft)
         self.chkDisableZoom = QCheckBox(self.tr('Disable zoom on selection'))
         self.chkDisableZoom.setChecked(self._saved_disable_zoom)
         self.chkDisableZoom.toggled.connect(self._save_state)
-        top.addWidget(self.chkDisableZoom)
         self.chkWindowMode = QCheckBox(self.tr('Separate window'))
-        top.addWidget(self.chkWindowMode)
-        root.addLayout(top)
 
         self._splitter = QSplitter(Qt.Orientation.Horizontal, self)
 
@@ -669,6 +666,16 @@ class CompartmentCompassWindow(QWidget):
         self.cmbLayer.setMinimumContentsLength(10)
         self.cmbLayer.setMinimumWidth(220)
         layerRow.addWidget(self.cmbLayer, 1)
+        # レイヤー一覧の更新。追加・削除は自動で反映されるが、名前の変更や
+        # レイヤーパネルでの並べ替えは反映されないため、押して作り直す。
+        self.btnRefreshLayers = QToolButton()
+        self.btnRefreshLayers.setIcon(
+            QgsApplication.getThemeIcon('/mActionRefresh.svg')
+        )
+        self.btnRefreshLayers.setAutoRaise(True)
+        self.btnRefreshLayers.setToolTip(self.tr('Refresh layer list'))
+        self.btnRefreshLayers.clicked.connect(self._refresh_layer_combo)
+        layerRow.addWidget(self.btnRefreshLayers)
         # レイヤー選択の右に、検索の書き方（Tips）と設定を開くアイコン
         self.btnTips = QToolButton()
         self.btnTips.setIcon(
@@ -739,6 +746,15 @@ class CompartmentCompassWindow(QWidget):
         self._filterTblSpacer.setFixedWidth(0)
         exportRow = QHBoxLayout()
         exportRow.setContentsMargins(0, 0, 0, 0)
+        # 表の上の左端。押した時点の選択でテーブルを絞り込む（選択があれば重ねて
+        # 絞り込み、選択なしで押すと解除）。状態は件数表示の文言で示す。
+        self.btnSelectionFilter = QPushButton(self.tr('Filter by selection'))
+        self.btnSelectionFilter.setEnabled(False)
+        self.btnSelectionFilter.clicked.connect(
+            self._on_selection_filter_clicked
+        )
+        exportRow.addWidget(self.btnSelectionFilter)
+        exportRow.addSpacing(12)
         # 書き出し。押せば書いて終わり。書き出す行は横のチェックで先に選ぶ
         # （オフ：絞り込んだ行すべて／オン：表で選んだ行だけ）。
         self.btnExportCsv = QPushButton(self.tr('Export CSV'))
@@ -752,7 +768,11 @@ class CompartmentCompassWindow(QWidget):
         self.chkExportSelected = QCheckBox(self.tr('Selected rows only'))
         exportRow.addWidget(self.chkExportSelected)
         self._update_export_tooltips()
+        self._fix_table_button_widths()
         exportRow.addStretch(1)
+        exportRow.addWidget(self.chkCollapseLeft)
+        exportRow.addWidget(self.chkDisableZoom)
+        exportRow.addWidget(self.chkWindowMode)
         rightLayout.addLayout(exportRow)
 
         filterRow = QHBoxLayout()
@@ -847,14 +867,6 @@ class CompartmentCompassWindow(QWidget):
         self.lblLegendJoin.setVisible(False)
         bottomRow.addWidget(self.lblLegendJoin)
         bottomRow.addStretch(1)
-        # 押した時点の選択でテーブルを絞り込む（もう一度押すと解除）。オン/オフの
-        # 見た目は持たせず、状態は件数表示の文言で示す。
-        self.btnSelectionFilter = QPushButton(self.tr('Filter by selection'))
-        self.btnSelectionFilter.setEnabled(False)
-        self.btnSelectionFilter.clicked.connect(
-            self._on_selection_filter_clicked
-        )
-        bottomRow.addWidget(self.btnSelectionFilter)
         self.btnEditMode = QPushButton(self.tr('Edit'))
         self.btnEditMode.setCheckable(True)
         self.btnEditMode.setEnabled(False)
@@ -882,6 +894,9 @@ class CompartmentCompassWindow(QWidget):
         self.chkCollapseLeft.setChecked(
             bool(splitter_sizes) and splitter_sizes[0] == 0
         )
+        self._splitter.widget(0).setVisible(
+            not self.chkCollapseLeft.isChecked()
+        )
         self.chkCollapseLeft.toggled.connect(self._on_collapse_left_toggled)
         self._splitter.splitterMoved.connect(self._on_splitter_moved)
         self._splitter.splitterMoved.connect(self._save_state)
@@ -893,7 +908,7 @@ class CompartmentCompassWindow(QWidget):
             self._on_table_selection_changed
         )
 
-        QgsProject.instance().layersAdded.connect(self._refresh_layer_combo)
+        QgsProject.instance().layersAdded.connect(self._on_layers_added)
         QgsProject.instance().layersRemoved.connect(self._refresh_layer_combo)
 
         self._refresh_layer_combo()
@@ -1217,9 +1232,11 @@ class CompartmentCompassWindow(QWidget):
         self.btnExportCsv.setText(self.tr('Export CSV'))
         self.btnExportGpkg.setText(self.tr('Export GPKG'))
         self.chkExportSelected.setText(self.tr('Selected rows only'))
+        self._fix_table_button_widths()
         self._update_export_tooltips()
         self.chkDisableZoom.setText(self.tr('Disable zoom on selection'))
         self.chkWindowMode.setText(self.tr('Separate window'))
+        self.btnRefreshLayers.setToolTip(self.tr('Refresh layer list'))
         self.btnTips.setToolTip(self.tr('Search tips'))
         self.btnSettings.setToolTip(self.tr('Settings'))
         self._settingDialog.setWindowTitle(self.tr('Setting'))
@@ -1309,14 +1326,19 @@ class CompartmentCompassWindow(QWidget):
         )
 
     def _on_collapse_left_toggled(self, checked):
+        # 閉じるときは左パネルを隠す。分割線で0まで寄せただけでは、分割の
+        # 部品が見えない左パネルの最小幅も数えるため、パネル全体が狭く
+        # ならなかった（閉じても最小幅が約1,300pxのまま）。
+        left = self._splitter.widget(0)
         sizes = self._splitter.sizes()
         total = sum(sizes)
         if checked:
             if sizes[0] > 0:
                 self._leftOpenWidth = sizes[0]
-            self._splitter.setSizes([0, total])
+            left.setVisible(False)
         else:
-            left_min = self._splitter.widget(0).minimumSizeHint().width()
+            left.setVisible(True)
+            left_min = left.minimumSizeHint().width()
             width = max(self._leftOpenWidth, left_min)
             self._splitter.setSizes([width, max(0, total - width)])
         self._save_state()
@@ -1325,6 +1347,9 @@ class CompartmentCompassWindow(QWidget):
         left = self._splitter.sizes()[0]
         if left > 0:
             self._leftOpenWidth = left
+        else:
+            # 分割線で0まで寄せたときも、閉じたときと同じく隠す
+            self._splitter.widget(0).setVisible(False)
         self.chkCollapseLeft.blockSignals(True)
         self.chkCollapseLeft.setChecked(left == 0)
         self.chkCollapseLeft.blockSignals(False)
@@ -1403,7 +1428,7 @@ class CompartmentCompassWindow(QWidget):
         self._judgeLayer = None
         try:
             QgsProject.instance().layersAdded.disconnect(
-                self._refresh_layer_combo
+                self._on_layers_added
             )
             QgsProject.instance().layersRemoved.disconnect(
                 self._refresh_layer_combo
@@ -1421,6 +1446,16 @@ class CompartmentCompassWindow(QWidget):
         self._layerCache = None
 
     # -- レイヤー一覧・テーブル --------------------------------------------
+
+    def _on_layers_added(self, *_args):
+        # レイヤーが追加された合図の時点では、レイヤーはまだレイヤーパネルの
+        # 木に入っていない（一覧は木から作るので、すぐ作ると新しいレイヤーが
+        # 出てこなかった）。木に入ってから作り直す。
+        QTimer.singleShot(0, self._refresh_layer_combo_if_alive)
+
+    def _refresh_layer_combo_if_alive(self):
+        if not sip.isdeleted(self):
+            self._refresh_layer_combo()
 
     def _refresh_layer_combo(self, *_args):
         current_id = self.cmbLayer.currentData()
@@ -1491,7 +1526,7 @@ class CompartmentCompassWindow(QWidget):
             return
         self._reset_column_config(layer)
         if _DEFER_TABLE_LOAD_ON_LAYER_SELECT and layer is not None:
-            self._reset_filter_state()
+            self._reset_filter_state(reload_table=False)
             self._release_table_model()
             self._apply_table_column_layout(layer, reset_filters=False)
         else:
@@ -2382,7 +2417,9 @@ class CompartmentCompassWindow(QWidget):
         frame = 2 * self.filterTbl.frameWidth()
         self.filterTbl.setFixedHeight(header_h + row_h + frame)
 
-    def _reset_filter_state(self):
+    def _reset_filter_state(self, reload_table=True):
+        # reload_table: 表をこのあと作り直す（レイヤー切替・読み込み）場合は
+        # False。フィルターを外しても表を読み直さない（作り直すので無駄になる）。
         self._filterIsNumeric = []
         self._filterProxy.set_matching_fids(None)
         self._pendingFilters = {}
@@ -2398,7 +2435,10 @@ class CompartmentCompassWindow(QWidget):
         self._filterDebounceTimer.stop()
         # レイヤーのフィルターも外す（レイヤー切替では切替前に外してある）
         self._layerFilterUnavailable = False
+        resets = self._tableModelResets
         if self._restore_layer_filter():
+            if reload_table:
+                self._reload_table_if_not_followed(resets)
             self._refresh_layer_selection(self._currentLayer)
 
     def _ordered_layer_fields(self, layer):
@@ -2586,7 +2626,7 @@ class CompartmentCompassWindow(QWidget):
         self._syncing_selection = True
         self._populatingTable = True
         try:
-            self._reset_filter_state()
+            self._reset_filter_state(reload_table=False)
             self._release_table_model()
             if layer is None:
                 self._apply_table_column_layout(layer, reset_filters=False)
@@ -2620,6 +2660,7 @@ class CompartmentCompassWindow(QWidget):
             self._layerCache = QgsVectorLayerCache(layer, _LAYER_CACHE_SIZE)
             self._layerCache.setCacheGeometry(False)
             self._tableModel = QgsAttributeTableModel(self._layerCache)
+            self._tableModel.modelReset.connect(self._on_table_model_reset)
             self._tableModel.loadLayer()
             self._tableLoadedUnderLeftoverFilter = (
                 layer.customProperty(_PROP_APPLIED_SUBSET_HASH) is not None
@@ -2700,6 +2741,24 @@ class CompartmentCompassWindow(QWidget):
 
     # -- 選択で絞り込み -------------------------------------------------
 
+    def _fix_table_button_widths(self):
+        # 表の上のボタン（選択で絞り込み・CSV・GPKG）は同じ幅にそろえる。
+        # 選択で絞り込みは「選択で絞り込み」⇔「選択の絞り込みを解除」と文字が
+        # 変わるので、長いほうも測る（変わるたびに右のボタンがずれないように）。
+        button = self.btnSelectionFilter
+        text = button.text()
+        widths = []
+        for label in (self.tr('Filter by selection'),
+                      self.tr('Clear selection filter')):
+            button.setText(label)
+            widths.append(button.sizeHint().width())
+        button.setText(text)
+        buttons = (button, self.btnExportCsv, self.btnExportGpkg)
+        for other in buttons[1:]:
+            widths.append(other.sizeHint().width())
+        for each in buttons:
+            each.setMinimumWidth(max(widths))
+
     def _update_selection_filter_button(self):
         layer = self._currentLayer
         try:
@@ -2740,11 +2799,27 @@ class CompartmentCompassWindow(QWidget):
             self._selectionFilterFids = None
         else:
             return
-        # 選択は絞り込みに使ったので、地図・表とも選択の無い状態にする
-        # （続けて選べば重ねて絞り込み、選ばずに押せば解除）。
-        self._apply_combined_filter(keep_selection=False)
-        self._update_count_label()
-        self._update_selection_filter_button()
+        # 絞り込み（特に解除で表を全件読み直すとき）は数秒かかり、その間は
+        # 画面が描き直されない。押したことが見えるよう、ボタンを押せない
+        # 状態・「処理中」の表示・待ちカーソルを先に描いてから始める。
+        self.btnSelectionFilter.setEnabled(False)
+        self.lblCount.setText(self.tr('Processing...'))
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.btnSelectionFilter.repaint()
+        self.lblCount.repaint()
+        QTimer.singleShot(0, self._run_selection_filter)
+
+    def _run_selection_filter(self):
+        try:
+            if sip.isdeleted(self):
+                return
+            # 選択は絞り込みに使ったので、地図・表とも選択の無い状態にする
+            # （続けて選べば重ねて絞り込み、選ばずに押せば解除）。
+            self._apply_combined_filter(keep_selection=False)
+            self._update_count_label()
+            self._update_selection_filter_button()
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def _apply_combined_filter(self, keep_selection=True):
         # 検索行の条件（_columnMatchedFids）と選択で絞り込み（_selectionFilterFids）
@@ -2785,7 +2860,10 @@ class CompartmentCompassWindow(QWidget):
             self._filterProxy.set_matching_fids(fids)
             if layer is None:
                 return
+            resets = self._tableModelResets
             map_changed = self._apply_layer_filter()
+            if map_changed:
+                self._reload_table_if_not_followed(resets)
             kept = [fid for fid in map_fids if fids is None or fid in fids]
             if set(layer.selectedFeatureIds()) != set(kept):
                 layer.selectByIds(kept)
@@ -2809,6 +2887,27 @@ class CompartmentCompassWindow(QWidget):
             )
 
     # -- レイヤーのフィルター -------------------------------------------
+
+    def _on_table_model_reset(self):
+        self._tableModelResets += 1
+
+    def _reload_table_if_not_followed(self, resets_before):
+        """レイヤーのフィルターを変えたのに表のモデルが読み直されていなければ、
+        読み直す。
+
+        フィルターを変えると、QGISの属性テーブルのモデルはふつう自分で
+        読み直す。ただし起きないことがある（一度0行になると以後は読み直さ
+        ない、など）。読み直されないまま絞り込みを外すと、表に行が足りない
+        まま（0件の検索のあとは0行のまま）になった。
+        """
+        model = self._tableModel
+        if model is None or self._tableModelResets != resets_before:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            model.loadLayer()
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def _apply_layer_filter(self):
         """今の絞り込み（検索行・選択で絞り込み）をレイヤーのフィルターにする。

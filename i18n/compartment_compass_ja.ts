@@ -76,6 +76,16 @@
     <name>CompartmentCompassWindow</name>
     <message>
         <location filename="../panel_widget.py" line="0"/>
+        <source>Processing...</source>
+        <translation>処理中…</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
+        <source>Refresh layer list</source>
+        <translation>レイヤー一覧を更新</translation>
+    </message>
+    <message>
+        <location filename="../panel_widget.py" line="0"/>
         <source>Copy</source>
         <translation>コピー</translation>
     </message>
